@@ -1,0 +1,5 @@
+# Automatically generated test vectors and local reports
+/cic_test_vectors/
+/rtl_test_case/
+/test_info.txt
+/test_info_pruning.txt

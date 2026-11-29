@@ -1,33 +1,25 @@
 function [y_out, info] = cic_golden_fixed(x_in, cfg)
 % CIC_GOLDEN_FIXED Эталонная fixed-point модель CIC-дециматора.
 %
-% Структура фильтра:
-%   N интеграторов -> децимация на R -> N comb-секций ->
-%   нормировка при необходимости -> приведение выходной разрядности
+% Структура:
+%   вход
+%   -> N интеграторов
+%   -> децимация
+%   -> N comb-секций
+%   -> PRE_NORM
+%   -> нормировка
+%   -> FIR-компенсация
+%   -> формирование выходной разрядности
 %
-% Формат данных:
-%   знаковый целочисленный формат в дополнительном коде.
-%
-% Переполнение:
-%   wrap-around после каждой арифметической операции.
-%
-% Hogenauer pruning:
-%   в текущей версии не реализован. Все внутренние стадии имеют
-%   постоянную полную разрядность.
-%
-% DECIMATION_PHASE:
-%   необязательный параметр cfg.DECIMATION_PHASE.
-%   Если он не задан, используется фаза R:
-%       y_dec = y_int(R:R:end)
-%   Это основной вариант для RTL.
-%   Для сравнения с dsp.CICDecimator можно перебирать фазы 1..R.
-%
-% Отладочные графики:
-%   cfg.PLOT_ENABLE = true  - включить построение графиков;
-%   cfg.PLOT_ENABLE = false - выключить построение графиков.
-%
-%   cfg.PLOT_INTERNAL = true  - показать внутренние сигналы;
-%   cfg.PLOT_INTERNAL = false - показать только вход и выход.
+% Поддерживается:
+%   - fixed-point signed arithmetic;
+%   - wrap-around;
+%   - Hogenauer pruning;
+%   - PRE_NORM;
+%   - нормировка;
+%   - FIR-компенсация;
+%   - различные режимы округления.
+
 
     cfg = cic_validate_cfg(cfg);
 
@@ -35,178 +27,493 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     M = cfg.M;
     N = cfg.N;
 
-    % Коэффициент усиления CIC-фильтра
+
+    % ============================================================
+    % Основные параметры CIC
+    % ============================================================
+
     info.gain = (R * M)^N;
 
-    % Прирост разрядности из-за усиления CIC
-    info.growth_width = ceil(N * log2(R * M));
+    info.growth_width = ceil(log2(info.gain));
 
-    % Полная внутренняя/выходная разрядность без потери значащих битов
-    info.full_width = cfg.IN_WIDTH + info.growth_width;
+    info.full_width = ...
+        cfg.IN_WIDTH + info.growth_width;
 
-    % В первой версии Hogenauer pruning не используется,
-    % поэтому все внутренние стадии имеют одинаковую полную разрядность
-    internal_width = info.full_width;
-    info.internal_width = internal_width;
 
-    % Приведение входа к диапазону знакового числа IN_WIDTH
-    x = cic_wrap_signed(double(x_in(:)), cfg.IN_WIDTH);
+    % ============================================================
+    % Hogenauer pruning
+    % ============================================================
 
-    % -------------------------
-    % Цепочка интеграторов
-    % -------------------------
-    int_states = zeros(N, 1);
-    y_int = zeros(size(x));
+    if cfg.PRUNING_EN
 
-    for i = 1:length(x)
-        sample = x(i);
+        [Bj, accum_width, pruning_info] = ...
+            cic_calc_pruning(cfg);
 
-        for st = 1:N
-            % Интегратор:
-            %   y[n] = y[n-1] + x[n]
-            %
-            % После сложения выполняется wrap-around,
-            % чтобы смоделировать переполнение в дополнительном коде.
-            int_states(st) = cic_wrap_signed(int_states(st) + sample, internal_width);
-            sample = int_states(st);
-        end
+    else
 
-        y_int(i) = sample;
+        % Без pruning ни одного LSB внутри CIC не удаляется
+        Bj = zeros(1, 2*N + 1);
+
+        accum_width = ...
+            info.full_width * ones(1, 2*N + 1);
+
+        % Последняя стадия здесь справочная.
+        accum_width(2*N + 1) = info.full_width;
+
+        pruning_info = struct();
+
     end
 
+    info.Bj = Bj;
+    info.accum_width = accum_width;
+
+    % Для совместимости со старым кодом
+    info.internal_width = info.full_width;
+
+
+    % ============================================================
+    % Вход
+    % ============================================================
+
+    x = cic_wrap_signed( ...
+        double(x_in(:)), ...
+        cfg.IN_WIDTH);
+
+
+    % ============================================================
+    % Интеграторы
+    % ============================================================
+
+    int_states = zeros(N, 1);
+
+    % Сохраняем выход каждой стадии отдельно
+    int_stage_data = cell(N, 1);
+
+    for st = 1:N
+        int_stage_data{st} = zeros(size(x));
+    end
+
+
+    for i = 1:length(x)
+
+        sample = x(i);
+
+        % До первого интегратора масштаб исходный:
+        % ни одного LSB ещё не удалено.
+        previous_B = 0;
+
+        for st = 1:N
+
+            current_B = Bj(st);
+
+            % Сколько дополнительных младших бит надо удалить
+            % перед данной стадией
+            delta_B = current_B - previous_B;
+
+            if delta_B < 0
+                error( ...
+                    "Некорректный pruning: Bj уменьшается между стадиями.");
+            end
+
+            if delta_B > 0
+
+                % Здесь важна именно разница Bj между стадиями.
+                sample = floor(sample / 2^delta_B);
+
+            end
+
+            % Приведение к ширине текущего аккумулятора
+            sample = cic_wrap_signed( ...
+                sample, ...
+                accum_width(st));
+
+            % Интегратор
+            int_states(st) = cic_wrap_signed( ...
+                int_states(st) + sample, ...
+                accum_width(st));
+
+            sample = int_states(st);
+
+            int_stage_data{st}(i) = sample;
+
+            previous_B = current_B;
+
+        end
+
+    end
+
+
+    y_int = int_stage_data{N};
+
+    info.integrator_stages = int_stage_data;
     info.after_integrators = y_int;
 
-    % -------------------------
-    % Децимация на R
-    % -------------------------
-    % По умолчанию первый выходной отсчёт формируется на R-м входном отсчёте.
-    % Это основная фаза, которую планируется использовать для RTL.
-    %
-    % Для справочного сравнения с dsp.CICDecimator можно задать:
-    %   cfg.DECIMATION_PHASE = 1..R
-    % и проверить другие фазы.
+
+    % ============================================================
+    % Децимация
+    % ============================================================
+
     if isfield(cfg, "DECIMATION_PHASE")
         decimation_phase = cfg.DECIMATION_PHASE;
     else
         decimation_phase = R;
     end
 
-    assert(decimation_phase >= 1 && decimation_phase <= R, ...
+    assert( ...
+        decimation_phase >= 1 && ...
+        decimation_phase <= R, ...
         "DECIMATION_PHASE должен быть в диапазоне 1..R");
+
 
     y_dec = y_int(decimation_phase:R:end);
 
     info.after_decimator = y_dec;
     info.decimation_phase = decimation_phase;
 
-    % -------------------------
-    % Цепочка comb-секций
-    % -------------------------
+
+    % ============================================================
+    % Comb-секции
+    % ============================================================
+
     y_comb = y_dec;
 
-    for st = 1:N
-        delay_line = zeros(M, 1);
-        stage_out = zeros(size(y_comb));
+    comb_stage_data = cell(N, 1);
 
-        for i = 1:length(y_comb)
-            current = y_comb(i);
+    % На вход первой comb-секции приходит результат
+    % последнего интегратора.
+    previous_B = Bj(N);
+
+
+    for st = 1:N
+
+        stage_index = N + st;
+
+        current_B = Bj(stage_index);
+
+        delta_B = current_B - previous_B;
+
+        if delta_B < 0
+            error( ...
+                "Некорректный pruning: Bj уменьшается между стадиями.");
+        end
+
+
+        % --------------------------------------------------------
+        % Удаление дополнительных LSB перед comb
+        % --------------------------------------------------------
+
+        if delta_B > 0
+
+            stage_input = floor( ...
+                y_comb / 2^delta_B);
+
+        else
+
+            stage_input = y_comb;
+
+        end
+
+
+        stage_width = accum_width(stage_index);
+
+        stage_input = cic_wrap_signed( ...
+            stage_input, ...
+            stage_width);
+
+
+        % --------------------------------------------------------
+        % Comb
+        % --------------------------------------------------------
+
+        delay_line = zeros(M, 1);
+
+        stage_out = zeros(size(stage_input));
+
+
+        for i = 1:length(stage_input)
+
+            current = stage_input(i);
+
             delayed = delay_line(end);
 
-            % Comb-секция:
-            %   y[n] = x[n] - x[n-M]
-            %
-            % После вычитания выполняется wrap-around.
-            stage_out(i) = cic_wrap_signed(current - delayed, internal_width);
+            stage_out(i) = cic_wrap_signed( ...
+                current - delayed, ...
+                stage_width);
 
-            % Обновление линии задержки
-            delay_line = [current; delay_line(1:end-1)];
+            delay_line = [ ...
+                current; ...
+                delay_line(1:end-1)];
+
         end
+
+
+        comb_stage_data{st} = stage_out;
 
         y_comb = stage_out;
+
+        previous_B = current_B;
+
     end
 
+
+    info.comb_stages = comb_stage_data;
     info.after_combs = y_comb;
 
-    % -------------------------
-    % Нормировка выходного сигнала
-    % -------------------------
-    y_full = y_comb;
 
-    % Текущая эффективная разрядность результата.
-    % До нормировки она равна полной внутренней разрядности.
-    current_width = info.full_width;
+    % ============================================================
+    % Текущая ширина и уже удалённые LSB после CIC
+    % ============================================================
+
+    if cfg.PRUNING_EN
+
+        cic_output_width = accum_width(2*N);
+        cic_pruning_shift = Bj(2*N);
+
+    else
+
+        cic_output_width = info.full_width;
+        cic_pruning_shift = 0;
+
+    end
+
+
+    info.cic_output_width = cic_output_width;
+    info.cic_pruning_shift = cic_pruning_shift;
+
+
+    % ============================================================
+    % PRE_NORM
+    % ============================================================
+
+    current_width = cic_output_width;
+
+    if cfg.NORMALIZE && ...
+            cfg.PRE_NORM_WIDTH > 0 && ...
+            cfg.PRE_NORM_WIDTH < current_width
+
+        y_pre_norm = cic_round_output( ...
+            y_comb, ...
+            current_width, ...
+            cfg.PRE_NORM_WIDTH, ...
+            cfg.ROUND_MODE);
+
+        pre_norm_width = cfg.PRE_NORM_WIDTH;
+
+    else
+
+        y_pre_norm = y_comb;
+        pre_norm_width = current_width;
+
+    end
+
+
+    info.after_pre_norm = y_pre_norm;
+
+    info.pre_norm_width = pre_norm_width;
+
+    % Здесь это только ДОПОЛНИТЕЛЬНОЕ усечение после CIC.
+    info.pre_norm_shift = ...
+        current_width - pre_norm_width;
+
+
+    % ============================================================
+    % Общий сдвиг масштаба
+    % ============================================================
+    %
+    % Например:
+    %
+    % pruning удалил 5 LSB;
+    % PRE_NORM удалил ещё 2;
+    %
+    % total_shift = 7.
+
+    total_scale_shift = ...
+        cic_pruning_shift + ...
+        info.pre_norm_shift;
+
+    info.total_scale_shift = total_scale_shift;
+
+
+    % ============================================================
+    % Нормировка
+    % ============================================================
 
     if cfg.NORMALIZE
-        % Пока нормировка реализована только для случая,
-        % когда коэффициент усиления является степенью двойки.
-        % Тогда деление можно заменить арифметическим сдвигом.
-        k = log2(info.gain);
 
-        if abs(k - round(k)) > 1e-12
-            error("Нормировка пока реализована только для gain, равного степени двойки.");
+        norm_gain = floor( ...
+            info.gain / 2^total_scale_shift);
+
+        if norm_gain < 1
+            error( ...
+                "После pruning/PRE_NORM коэффициент нормировки стал меньше 1.");
         end
 
-        shift_norm = round(k);
 
-        % Модель поведения арифметического сдвига вправо:
-        % для отрицательных чисел используется floor.
-        y_full = floor(y_full / 2^shift_norm);
+        % SystemVerilog signed division округляет к нулю
+        y_norm = fix( ...
+            y_pre_norm / norm_gain);
 
-        info.normalization_shift = shift_norm;
 
-        % После нормировки эффективная разрядность уменьшается.
-        % Например:
-        %   FULL_WIDTH = 20
-        %   gain = 16 = 2^4
-        %   после нормировки effective_width = 20 - 4 = 16
-        current_width = info.full_width - shift_norm;
+        y_norm = cic_wrap_signed( ...
+            y_norm, ...
+            pre_norm_width);
+
+
+        % После нормировки полезная разрядность
+        % соответствует входной разрядности CIC.
+        effective_width = ...
+            info.full_width - ...
+            info.growth_width;
+
     else
-        info.normalization_shift = 0;
+
+        norm_gain = 1;
+
+        y_norm = y_pre_norm;
+
+        effective_width = ...
+            pre_norm_width;
+
     end
 
-    info.current_width_after_normalization = current_width;
 
-    % -------------------------
-    % Формирование выходной разрядности
-    % -------------------------
+    info.norm_gain = norm_gain;
+
+    info.after_normalization = y_norm;
+
+    info.effective_width = effective_width;
+
+
+    % ============================================================
+    % Подготовка входа FIR
+    % ============================================================
+
+    y_for_comp = cic_wrap_signed( ...
+        y_norm, ...
+        effective_width);
+
+    info.before_compensation = y_for_comp;
+
+
+    % ============================================================
+    % FIR-компенсация
+    % ============================================================
+
+    if cfg.COMP_AFR
+
+        [y_comp, comp_info] = ...
+            cic_fir_comp_fixed( ...
+                y_for_comp, ...
+                effective_width, ...
+                cfg);
+
+        comp_width = ...
+            comp_info.output_width;
+
+        info.comp_acc_width = ...
+            comp_info.acc_width;
+
+    else
+
+        y_comp = y_for_comp;
+
+        comp_width = effective_width;
+
+        info.comp_acc_width = ...
+            effective_width;
+
+    end
+
+
+    info.after_compensation = y_comp;
+
+    info.comp_width = comp_width;
+
+
+    % ============================================================
+    % Удаление guard-бит FIR
+    % ============================================================
+
+    if cfg.COMP_AFR
+
+        y_effective = cic_wrap_signed( ...
+            y_comp, ...
+            effective_width);
+
+    else
+
+        y_effective = y_comp;
+
+    end
+
+
+    info.after_comp_resize = ...
+        y_effective;
+
+
+    % ============================================================
+    % Формирование выхода
+    % ============================================================
+
     switch cfg.OUTPUT_MODE
+
         case "full"
-            % Полная выходная разрядность текущего результата.
-            % Если нормировка выключена, это FULL_WIDTH.
-            % Если нормировка включена, это FULL_WIDTH - normalization_shift.
-            y_out = cic_wrap_signed(y_full, current_width);
-            info.output_width = current_width;
+
+            if cfg.COMP_AFR
+
+                y_out = cic_wrap_signed( ...
+                    y_comp, ...
+                    comp_width);
+
+                info.output_width = ...
+                    comp_width;
+
+            else
+
+                y_out = cic_wrap_signed( ...
+                    y_effective, ...
+                    effective_width);
+
+                info.output_width = ...
+                    effective_width;
+
+            end
+
 
         case "custom"
-            % Неполная выходная разрядность OUT_WIDTH
-            % с выбранным режимом округления.
-            %
-            % Важно: если была нормировка, приводим не от исходного FULL_WIDTH,
-            % а от текущей эффективной разрядности после нормировки.
-            y_out = cic_round_output(y_full, current_width, cfg.OUT_WIDTH, cfg.ROUND_MODE);
-            info.output_width = cfg.OUT_WIDTH;
+
+            y_out = cic_round_output( ...
+                y_effective, ...
+                effective_width, ...
+                cfg.OUT_WIDTH, ...
+                cfg.ROUND_MODE);
+
+            info.output_width = ...
+                cfg.OUT_WIDTH;
+
 
         otherwise
-            error("Неизвестный режим OUTPUT_MODE: %s", cfg.OUTPUT_MODE);
+
+            error( ...
+                "Неизвестный режим OUTPUT_MODE: %s", ...
+                cfg.OUTPUT_MODE);
+
     end
 
-    % -------------------------
-    % Отладочная визуализация
-    % -------------------------
-    % По умолчанию cfg.PLOT_ENABLE = false.
-    %
-    % Чтобы включить графики, в тестовом скрипте нужно задать:
-    %   cfg.PLOT_ENABLE = true;
-    %
-    % Чтобы выключить графики:
-    %   cfg.PLOT_ENABLE = false;
-    %
-    % Чтобы рисовать внутренние сигналы:
-    %   cfg.PLOT_INTERNAL = true;
-    %
-    % Чтобы рисовать только вход и выход:
-    %   cfg.PLOT_INTERNAL = false;
+
+    info.output = y_out;
+
+
+    % ============================================================
+    % Графики
+    % ============================================================
+
     if cfg.PLOT_ENABLE
-        cic_plot_debug(x, y_out, info, cfg);
+        cic_plot_debug( ...
+            x, ...
+            y_out, ...
+            info, ...
+            cfg);
     end
+
 end

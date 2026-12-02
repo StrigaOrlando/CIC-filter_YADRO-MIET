@@ -299,6 +299,7 @@ module cic_decimator_top #(
                 .L               (COMP_L)              ,
                 .COEFF_FRAC_BITS (COMP_COEFF_FRAC_BITS),
                 .COEFF_Q         (COMP_COEFF_Q)        ,
+                .ROUND_MODE      (ROUND_MODE)          ,
                 .NUM_CHANNELS    (NUM_CHANNELS)        ,
                 .TID_WIDTH       (TID_WIDTH)
             ) u_fir_comp (

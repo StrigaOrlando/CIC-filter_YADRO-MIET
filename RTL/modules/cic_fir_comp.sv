@@ -1,11 +1,12 @@
 module cic_fir_comp #(
-    parameter int IN_WIDTH             = 16               ,
-    parameter int OUT_WIDTH            = 24               ,
-    parameter int L                    = 7                ,
-    parameter int COEFF_FRAC_BITS      = 7                ,
-    parameter int signed COEFF_Q [0:3] = '{256, -64, 1, 4},
-    parameter int NUM_CHANNELS         = 1                ,
-    parameter int TID_WIDTH            = (NUM_CHANNELS <= 1) ? 1 : $clog2(NUM_CHANNELS)
+    parameter int IN_WIDTH             = 16                                            ,
+    parameter int OUT_WIDTH            = 24                                            ,
+    parameter int L                    = 7                                             ,
+    parameter int COEFF_FRAC_BITS      = 7                                             ,
+    parameter int signed COEFF_Q [0:3] = '{256, -64, 1, 4}                             ,
+    parameter int NUM_CHANNELS         = 1                                             ,
+    parameter int TID_WIDTH            = (NUM_CHANNELS <= 1) ? 1 : $clog2(NUM_CHANNELS),
+    parameter int ROUND_MODE           = 0
 ) (
     input  logic                            clk          ,
     input  logic                            rst_n        ,
@@ -47,6 +48,8 @@ module cic_fir_comp #(
     logic signed [ACC_WIDTH - 1 : 0] coeff_term [0:HALF_TAPS]            ;
     logic signed [ACC_WIDTH - 1 : 0] sum_stage [0:HALF_TAPS]             ;
     logic signed [ACC_WIDTH - 1 : 0] scaled_sum                          ;
+    logic signed [ACC_WIDTH - 1 : 0] floor_value                         ;
+    logic fractional_nonzero                                             ;
     logic signed [OUT_WIDTH - 1 : 0] resized_sum                         ;
     logic [TID_WIDTH - 1 : 0] state_tid                                  ;
 
@@ -120,7 +123,33 @@ module cic_fir_comp #(
     endgenerate
 
 // Удаление добавленного масштаба коэффициентов
-    assign scaled_sum = $signed(sum_stage[HALF_TAPS]) >>> COEFF_FRAC_BITS;
+    assign floor_value = $signed(sum_stage[HALF_TAPS]) >>> COEFF_FRAC_BITS;
+
+    generate
+        if (COEFF_FRAC_BITS > 0) begin : gen_fractional
+            localparam int FRAC_W = (COEFF_FRAC_BITS < ACC_WIDTH)
+                                  ? COEFF_FRAC_BITS : ACC_WIDTH;
+
+            assign fractional_nonzero = |sum_stage[HALF_TAPS][FRAC_W-1:0];
+        end else begin : gen_integer
+            assign fractional_nonzero = 1'b0;
+        end
+    endgenerate
+
+// Округление согласно выбранному режиму
+    always_comb begin
+        scaled_sum = floor_value;
+
+        case (ROUND_MODE)
+            1: if (fractional_nonzero)
+                   scaled_sum = floor_value + ACC_WIDTH'(1);
+
+            2: if (sum_stage[HALF_TAPS][ACC_WIDTH-1] && fractional_nonzero)
+                   scaled_sum = floor_value + ACC_WIDTH'(1);
+
+            default: ;
+        endcase
+    end
 
 // Приведение к выходгой разрядности
     assign resized_sum = $signed(scaled_sum);

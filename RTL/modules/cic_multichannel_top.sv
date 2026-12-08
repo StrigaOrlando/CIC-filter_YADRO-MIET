@@ -34,8 +34,8 @@ module cic_channel_fifo #(
 
     assign o_rd_data = o_empty ? '0 : mem[rd_ptr_ff];
 
-    assign do_read  = i_rd_en && !o_empty            ;
-    assign do_write = i_wr_en && (!o_full || do_read);
+    assign do_read  = i_rd_en && !o_empty;
+    assign do_write = i_wr_en && !o_full ;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -111,7 +111,8 @@ module cic_load_aware_arbiter #(
     parameter int TID_WIDTH      = (NUM_CHANNELS <= 1) ? 1 : $clog2(NUM_CHANNELS),
     parameter int LEVEL_WIDTH    = 5                                             ,
     parameter int AGE_LIMIT      = 32                                            ,
-    parameter int HIGH_WATERMARK = 12
+    parameter int HIGH_WATERMARK = 12                                            ,
+    parameter bit REGISTER_KEYS  = 1'b0
 ) (
     input  logic                 clk                               ,
     input  logic                 rst_n                             ,
@@ -121,7 +122,8 @@ module cic_load_aware_arbiter #(
     output logic                 o_grant_valid                     ,
     output logic [TID_WIDTH-1:0] o_grant_tid                       ,
 
-    input  logic                 i_grant_take
+    input  logic                 i_grant_take                     ,
+    input  logic [NUM_CHANNELS-1:0] i_write
 );
 
     localparam int AGE_WIDTH =
@@ -130,65 +132,99 @@ module cic_load_aware_arbiter #(
     logic [TID_WIDTH-1:0] rr_ptr_ff                 ;
     logic [AGE_WIDTH-1:0] age_ff [0:NUM_CHANNELS-1] ;
 
-    logic urgent_exists  ;
-    logic pressure_exists;
+    localparam int METRIC_WIDTH = (AGE_WIDTH > LEVEL_WIDTH) ? AGE_WIDTH : LEVEL_WIDTH;
+    localparam int KEY_WIDTH    = 2 + METRIC_WIDTH + 1                               ;
+    localparam int LEAF_COUNT   = 2**$clog2(NUM_CHANNELS)                            ;
 
-    always_comb begin
-        urgent_exists   = 1'b0;
-        pressure_exists = 1'b0;
+    logic [KEY_WIDTH-1:0] key_tree [1:2*LEAF_COUNT-1];
+    logic [TID_WIDTH-1:0] tid_tree [1:2*LEAF_COUNT-1];
 
-        for (int c = 0; c < NUM_CHANNELS; c = c + 1) begin
-            if (i_level[c] != 0) begin
-                if (age_ff[c] >= AGE_LIMIT)
-                    urgent_exists = 1'b1;
+    function automatic logic [KEY_WIDTH-2:0] make_priority (
+        input logic [LEVEL_WIDTH-1:0] level,
+        input logic [AGE_WIDTH-1:0]   age
+    );
+        logic [1:0]              prio_class;
+        logic [METRIC_WIDTH-1:0] metric    ;
+        begin
+            prio_class = 2'b00;
+            metric     = '0   ;
 
-                if (i_level[c] >= HIGH_WATERMARK)
-                    pressure_exists = 1'b1;
-            end
-        end
-    end
-
-    always_comb begin
-        int idx                           ;
-        logic found                       ;
-        logic [AGE_WIDTH-1:0]   best_age  ;
-        logic [LEVEL_WIDTH-1:0] best_level;
-
-        o_grant_valid = 1'b0     ;
-        o_grant_tid   = rr_ptr_ff;
-
-        found      = 1'b0;
-        best_age   = '0  ;
-        best_level = '0  ;
-
-        for (int offset = 0; offset < NUM_CHANNELS; offset = offset + 1) begin
-            idx = rr_ptr_ff + offset;
-            if (idx >= NUM_CHANNELS)
-                idx = idx - NUM_CHANNELS;
-
-            if (i_level[idx] != 0) begin
-                if (urgent_exists) begin
-                    if ((age_ff[idx] >= AGE_LIMIT) &&
-                        (!found || (age_ff[idx] > best_age))) begin
-                        found       = 1'b1              ;
-                        best_age    = age_ff[idx]       ;
-                        o_grant_tid = idx[TID_WIDTH-1:0];
-                    end
-                end else if (pressure_exists) begin
-                    if (!found || (i_level[idx] > best_level)) begin
-                        found       = 1'b1              ;
-                        best_level  = i_level[idx]      ;
-                        o_grant_tid = idx[TID_WIDTH-1:0];
-                    end
-                end else if (!found) begin
-                    found       = 1'b1              ;
-                    o_grant_tid = idx[TID_WIDTH-1:0];
+            if (level != 0) begin
+                if (age >= AGE_LIMIT) begin
+                    prio_class = 2'b11;
+                    metric     = METRIC_WIDTH'(age);
+                end else if (level >= HIGH_WATERMARK) begin
+                    prio_class = 2'b10;
+                    metric     = METRIC_WIDTH'(level);
+                end else begin
+                    prio_class = 2'b01;
                 end
             end
+
+            return {prio_class, metric};
+        end
+    endfunction
+
+    // Ключ приоритета: класс, время ожидания/заполненность, положение относительно RR
+    generate
+        for (genvar c = 0; c < LEAF_COUNT; c = c + 1) begin : gen_key
+            if (c < NUM_CHANNELS) begin : gen_channel
+                logic [KEY_WIDTH-2:0] priority_key;
+                logic                 rr_after    ;
+
+                assign rr_after = (TID_WIDTH'(c) >= rr_ptr_ff);
+
+                if (REGISTER_KEYS) begin : gen_registered
+                    logic [LEVEL_WIDTH-1:0] level_no_read  ;
+                    logic [LEVEL_WIDTH-1:0] level_read     ;
+                    logic [AGE_WIDTH-1:0]   age_no_read    ;
+                    logic [KEY_WIDTH-2:0]   key_no_read    ;
+                    logic [KEY_WIDTH-2:0]   key_read       ;
+                    logic [KEY_WIDTH-2:0]   priority_ff    ;
+
+                    // Расчёт приоритета следующего такта для обоих вариантов чтения
+                    assign level_no_read = i_write[c] ? i_level[c] + 1'b1 : i_level[c];
+                    assign level_read    = i_write[c] ? i_level[c] : i_level[c] - 1'b1;
+                    assign age_no_read   = (i_level[c] == 0) ? '0 :
+                                           ((&age_ff[c]) ? age_ff[c] : age_ff[c] + 1'b1);
+
+                    assign key_no_read = make_priority(level_no_read, age_no_read);
+                    assign key_read    = make_priority(level_read, AGE_WIDTH'(0)) ;
+
+                    always_ff @(posedge clk or negedge rst_n) begin
+                        if (!rst_n)
+                            priority_ff <= '0;
+                        else if (i_grant_take && (o_grant_tid == c))
+                            priority_ff <= key_read;
+                        else
+                            priority_ff <= key_no_read;
+                    end
+
+                    assign priority_key = priority_ff;
+                end else begin : gen_combinational
+                    assign priority_key = make_priority(i_level[c], age_ff[c]);
+                end
+
+                assign key_tree[LEAF_COUNT+c] = {priority_key, rr_after};
+                assign tid_tree[LEAF_COUNT+c] = TID_WIDTH'(c)          ;
+            end else begin : gen_unused
+                assign key_tree[LEAF_COUNT+c] = '0;
+                assign tid_tree[LEAF_COUNT+c] = '0;
+            end
         end
 
-        o_grant_valid = found;
-    end
+        // Дерево сравнений, при равных ключах выбирается канал с меньшим номером
+        for (genvar k = 1; k < LEAF_COUNT; k = k + 1) begin : gen_compare
+            logic select_right;
+
+            assign select_right = (key_tree[2*k+1] > key_tree[2*k])             ;
+            assign key_tree[k]  = select_right ? key_tree[2*k+1] : key_tree[2*k];
+            assign tid_tree[k]  = select_right ? tid_tree[2*k+1] : tid_tree[2*k];
+        end
+    endgenerate
+
+    assign o_grant_valid = (key_tree[1][KEY_WIDTH-1 -: 2] != 2'b00);
+    assign o_grant_tid   = o_grant_valid ? tid_tree[1] : rr_ptr_ff ;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -338,14 +374,16 @@ module cic_multichannel_top #(
                 .TID_WIDTH      (TID_WIDTH)   ,
                 .LEVEL_WIDTH    (LEVEL_WIDTH) ,
                 .AGE_LIMIT      (AGE_LIMIT)   , 
-                .HIGH_WATERMARK (HIGH_WATERMARK)
+                .HIGH_WATERMARK (HIGH_WATERMARK),
+                .REGISTER_KEYS  (1'b1)
             ) u_arbiter (
                 .clk           (i_clk)      ,
                 .rst_n         (i_rst_n)    ,
                 .i_level       (fifo_level) ,
                 .o_grant_valid (grant_valid),
                 .o_grant_tid   (grant_tid)  ,
-                .i_grant_take  (grant_take)
+                .i_grant_take  (grant_take),
+                .i_write       (fifo_wr_en)
             );
         end else begin : gen_simple_arbiter
             cic_simple_arbiter #(

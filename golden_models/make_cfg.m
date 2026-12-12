@@ -1,4 +1,4 @@
-function cfg = make_cfg(IN_WIDTH, OUT_WIDTH, R, M, N, OUTPUT_MODE, ROUND_MODE, NORMALIZE)
+function cfg = make_cfg(IN_WIDTH, OUT_WIDTH, R, M, N, OUTPUT_MODE, ROUND_MODE, NORMALIZE, NUM_CHANNELS)
 % MAKE_CFG Создание структуры параметров CIC-фильтра.
 
     cfg.IN_WIDTH = IN_WIDTH;
@@ -11,6 +11,10 @@ function cfg = make_cfg(IN_WIDTH, OUT_WIDTH, R, M, N, OUTPUT_MODE, ROUND_MODE, N
     cfg.OUTPUT_MODE = string(OUTPUT_MODE);
     cfg.ROUND_MODE = string(ROUND_MODE);
     cfg.NORMALIZE = logical(NORMALIZE);
+    if nargin < 9
+        NUM_CHANNELS = 1;
+    end
+    cfg.NUM_CHANNELS = NUM_CHANNELS;
 
     % Предварительное уменьшение разрядности перед нормировкой
     cfg.PRE_NORM_WIDTH = 0;

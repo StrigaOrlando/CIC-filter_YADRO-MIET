@@ -146,88 +146,28 @@ function [Bj, accum_width, info] = cic_calc_pruning(cfg)
     trunc_noise_std = ...
         sqrt(trunc_noise_variance);
 
-    % При trunc_bits = 0 логарифм нуля использовать нельзя.
-    %
-    % В таком режиме pruning фактически не имеет бюджета
-    % для удаления младших бит.
-    if trunc_bits == 0
+    % Расчёт повторяет gen_package_file.py
+    log2_noise_std = log2(trunc_noise_std);
+    half_log_6_over_N = 0.5 * log2(6 / N);
+    Bj = max(0, floor(minus_log2_F(1:2*N) + log2_noise_std + half_log_6_over_N));
+    Bj(end+1) = trunc_bits;
+    accum_width = full_width - Bj;
+    accum_width(end) = Bout;
 
-        Bj = zeros(1, num_stages);
-
-        accum_width = ...
-            full_width * ones(1, num_stages);
-
-        accum_width(end) = full_width;
-
-    else
-
-        log2_noise_std = ...
-            log2(trunc_noise_std);
-
-        half_log_6_over_N = ...
-            0.5 * log2(6 / N);
-
-
-        % Стадии 1 ... 2N
-        Bj = zeros(1, num_stages);
-
-        for j = 1:2*N
-
-            Bj(j) = floor( ...
-                minus_log2_F(j) + ...
-                log2_noise_std + ...
-                half_log_6_over_N);
-
-        end
-
-
-        % Bj не должен быть отрицательным
-        Bj(1:2*N) = max( ...
-            Bj(1:2*N), ...
-            0);
-
-
-        % Нельзя удалить больше FULL_WIDTH бит
-        Bj(1:2*N) = min( ...
-            Bj(1:2*N), ...
-            full_width);
-
-        % ============================================================
-        % Приведение Bj к физически реализуемой последовательности
-        % ============================================================
-        %
-        % После удаления младших бит на предыдущей стадии
-        % восстановить их на следующей стадии невозможно.
-        %
-        % Поэтому количество уже отброшенных LSB не должно
-        % уменьшаться вдоль тракта.
-        
-        for j = 2:2*N
-        
-            if Bj(j) < Bj(j-1)
-                Bj(j) = Bj(j-1);
-            end
-        
-        end
-
-
-        % Последняя стадия соответствует
-        % конечному выходному усечению
-        Bj(2*N + 1) = trunc_bits;
-
-
-        % ========================================================
-        % AccumWidth
-        % ========================================================
-
-        accum_width = ...
-            full_width - Bj;
-
-        % Для последней стадии явно задаём Bout
-        accum_width(2*N + 1) = Bout;
-
+    % При сравнении с готовым package фактические Bj имеют приоритет
+    if isfield(cfg, "Bj") && ~isempty(cfg.Bj)
+        validateattributes(cfg.Bj, {'numeric'}, ...
+            {'vector','real','finite','integer','nonnegative','numel',num_stages});
+        Bj = double(cfg.Bj(:).');
+        accum_width = full_width - Bj;
+        accum_width(end) = Bout;
     end
+    assert(all(accum_width(1:2*N) >= 1), "Ширина внутренней стадии должна быть положительной");
 
+    if isfield(cfg, "ACCUM_WIDTH") && ~isempty(cfg.ACCUM_WIDTH)
+        assert(isequal(double(cfg.ACCUM_WIDTH(:).'), accum_width), ...
+            "AccumWidth в package не соответствует FULL_WIDTH и Bj");
+    end
 
     % ============================================================
     % Дополнительная информация

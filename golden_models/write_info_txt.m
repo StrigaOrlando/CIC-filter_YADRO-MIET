@@ -47,6 +47,12 @@ function write_info_txt(filename, cfg, info, test_name, input_len, output_len)
     fprintf(fid, "R = %d\n", cfg.R);
     fprintf(fid, "M = %d\n", cfg.M);
     fprintf(fid, "N = %d\n", cfg.N);
+    if isfield(info, "num_channels")
+        fprintf(fid, "NUM_CHANNELS = %d\n", info.num_channels);
+    end
+    if isfield(cfg, "PACKAGE_FILE")
+        fprintf(fid, "PACKAGE_FILE = %s\n", cfg.PACKAGE_FILE);
+    end
 
     fprintf(fid, "OUTPUT_MODE = %s\n", cfg.OUTPUT_MODE);
     fprintf(fid, "ROUND_MODE = %s\n", cfg.ROUND_MODE);
@@ -306,6 +312,16 @@ function write_info_txt(filename, cfg, info, test_name, input_len, output_len)
 
     end
 
+
+    if isfield(info, "NORM_FRAC_BITS")
+        fprintf(fid, "NORM_FRAC_BITS = %d\n", info.NORM_FRAC_BITS);
+        fprintf(fid, "NORM_CSD_TERM_COUNT = %d\n", info.NORM_CSD_TERM_COUNT);
+        fprintf(fid, "NORM_CSD_SHIFT =");
+        fprintf(fid, " %d", info.NORM_CSD_SHIFT);
+        fprintf(fid, "\nNORM_CSD_NEGATIVE =");
+        fprintf(fid, " %d", info.NORM_CSD_NEGATIVE);
+        fprintf(fid, "\n");
+    end
 
     if isfield(info, "effective_width")
 

@@ -8,8 +8,12 @@ function y = cic_wrap_signed(x, width)
 % Диапазон:
 %   -2^(width-1) ... 2^(width-1)-1
 
-    min_val = -2^(width - 1);
-    mod_val = 2^width;
-
-    y = mod(round(x) - min_val, mod_val) + min_val;
+    validateattributes(width, {'numeric'}, {'scalar','integer','positive','<=',53});
+    x = round(double(x));
+    assert(all(isfinite(x(:)) & abs(x(:)) <= flintmax), ...
+        "Промежуточное значение превышает точность double");
+    modulus = 2^width;
+    y = x - floor(x / modulus) * modulus;
+    negative = y >= modulus / 2;
+    y(negative) = y(negative) - modulus;
 end

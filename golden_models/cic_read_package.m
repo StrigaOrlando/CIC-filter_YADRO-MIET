@@ -3,8 +3,7 @@ function cfg = cic_read_package(filename)
 % Поддерживаются числовые константы и массивы, создаваемые gen_package_file.py
     source = fileread(filename);
     source = regexprep(source, '//[^\r\n]*', '');
-    assert(~isempty(regexp(source, '\bpackage\s+cic_parameters_pkg\s*;', 'once')), ...
-        "Не найден package cic_parameters_pkg");
+    assert(~isempty(regexp(source, '\<package\s+cic_parameters_pkg\s*;', 'once')), "Не найден package cic_parameters_pkg");
 
     output_mode = get_parameter(source, 'OUTPUT_MODE');
     round_mode = get_parameter(source, 'ROUND_MODE');
@@ -33,7 +32,7 @@ function cfg = cic_read_package(filename)
 end
 
 function value = get_parameter(source, name)
-    pattern = ['\blocalparam\s+[^;\r\n]*?\b', name, ...
+    pattern = ['\<localparam\s+[^;\r\n]*?\<', name, ...
         '\s*(?:\[[^\]\r\n]+\]\s*)?=\s*([^;\r\n]+);'];
     matched = regexp(source, pattern, 'tokens');
     assert(numel(matched) == 1, "Ожидается одно определение параметра %s", name);

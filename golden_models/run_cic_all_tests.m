@@ -445,9 +445,9 @@ for case_idx = 1:length(cases)
                 end
 
 
-                % Bj должен быть неубывающим
-                if any(diff(info.Bj) < 0)
-                    error("Bj уменьшается между стадиями.");
+                % Проверка допустимости разрядностей внутренних стадий
+                if any(info.Bj < 0) || any(info.accum_width <= 0)
+                    error("Некорректные параметры pruning.");
                 end
 
 

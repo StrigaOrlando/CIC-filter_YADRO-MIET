@@ -20,7 +20,6 @@ package cic_parameters_pkg;
     localparam bit OUTPUT_MODE        = 1'b0; // Полная/неполная выходная разрядность 1/0
     localparam bit NORMALIZE          = 1'b1; // Наличие/отсутствие нормировки 1/0
     localparam bit PRUNING_EN         = 1'b1; // наличие/отсутствие Hogenauer pruning 1/0
-    localparam bit STOPBAND_EXT       = 1'b0; // наличие/отсутствие расширения полосы задерживания 1/0
 
     localparam logic [1:0] ROUND_MODE = 2'd0; // режимы округления для приведения разрядности, 0 - усечение, 1 - к +inf, 2 - к нулю
     localparam bit COMP_AFR           = 1'b1; // наличие/отсутствие КИХ-компенсации АЧХ 1/0

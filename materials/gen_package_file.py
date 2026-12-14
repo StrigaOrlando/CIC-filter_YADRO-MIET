@@ -12,7 +12,9 @@ gen_package_file.py
     python gen_package_file.py --N 3 --R 8 --M 1 --Bin 12 --Bout 12
     python gen_package_file.py --N 3 --R 32 --M 1 --Bin 12 --Bout 12 --COMP_L 5 --COMP_B 12 --COMP_WP_PI 0.5
 
-Для генерации при включённой нормировке требуется установленный MATLAB. Файл csd_divider.m разместите
+Для генерации нужны MATLAB с Signal Processing Toolbox, calc_cic_fir_coef.m
+и gb_mcm_two.m рядом со скриптом. Граф MCM формируется всегда, входная ширина КИХ равна Bout.
+При включённой нормировке дополнительно вызывается csd_divider. Файл csd_divider.m разместите
 рядом с этим скриптом либо укажите --csd-file. Если MATLAB не найден автоматически,
 укажите --matlab-exe. Дополнительные пакеты Python не требуются.
 
@@ -198,19 +200,8 @@ def compensation_parameters(N: int, R: int, L: int = 5, B: int = 12,
 # ---------------------------------------------------------------------------
 # Вызов исходной MATLAB-функции нормировки
 # ---------------------------------------------------------------------------
-def matlab_csd_divider(divisor, matlab_exe=None, csd_file=None):
-    """Вызывает csd_divider(D) в MATLAB и возвращает её структуру через JSON.
-
-    Второй аргумент не передаётся: используется точность из исходного .m-файла.
-    Вычисление CSD выполняется исключительно в MATLAB.
-    """
-    if not math.isfinite(divisor) or divisor <= 0:
-        raise ValueError("Делитель для csd_divider должен быть конечным и положительным.")
-    source = Path(csd_file) if csd_file else Path(__file__).with_name("csd_divider.m")
-    source = source.resolve()
-    if not source.is_file() or source.name != "csd_divider.m":
-        raise ValueError(f"Не найден файл csd_divider.m: {source}")
-
+def _run_matlab(request, calculation, matlab_exe):
+    """Запускает сценарий MATLAB и читает числовые результаты из JSON."""
     # Явный путь имеет приоритет, затем используются переменная среды и PATH.
     executable = matlab_exe or os.environ.get("MATLAB_EXE") or shutil.which("matlab")
     if executable is None and os.name == "nt":
@@ -221,18 +212,16 @@ def matlab_csd_divider(divisor, matlab_exe=None, csd_file=None):
     if executable is None:
         raise RuntimeError("MATLAB не найден. Укажите --matlab-exe с путём к MATLAB.")
 
-    temporary = Path(tempfile.gettempdir()) / ("cic_csd_" + uuid.uuid4().hex)
+    temporary = Path(tempfile.gettempdir()) / ("cic_pkg_" + uuid.uuid4().hex)
     temporary.mkdir()
     try:
-        request = {"divisor": divisor, "sourceDir": str(source.parent),
-                   "outputFile": str(temporary / "result.json")}
+        request = dict(request, outputFile=str(temporary / "result.json"))
         (temporary / "request.json").write_text(json.dumps(request), encoding="utf-8")
         # run() выполняет сценарий в его каталоге; пути передаются как данные JSON.
-        script = temporary / "call_csd.m"
+        script = temporary / "call_package.m"
         script.write_text(
             "request = jsondecode(fileread('request.json'));\n"
-            "addpath(request.sourceDir, '-begin');\n"
-            "c = csd_divider(request.divisor);\n"
+            + calculation +
             "fid = fopen(request.outputFile, 'w', 'n', 'UTF-8');\n"
             "assert(fid ~= -1, 'Cannot create MATLAB result file');\n"
             "cleanup = onCleanup(@() fclose(fid));\n"
@@ -252,18 +241,47 @@ def matlab_csd_divider(divisor, matlab_exe=None, csd_file=None):
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("MATLAB не завершил расчёт за 300 секунд.") from exc
         if completed.returncode:
-            raise RuntimeError("Ошибка MATLAB при вызове csd_divider:\n" +
+            raise RuntimeError("Ошибка MATLAB при расчёте параметров:\n" +
                                completed.stdout + completed.stderr)
         output = temporary / "result.json"
         if not output.is_file():
-            raise RuntimeError("MATLAB не создал файл результата csd_divider.")
-        result = json.loads(output.read_text(encoding="utf-8-sig"))
+            raise RuntimeError("MATLAB не создал файл результата.")
+        return json.loads(output.read_text(encoding="utf-8-sig"))
     finally:
         # Удаляем только собственные временные файлы в созданном для вызова каталоге.
-        for name in ("request.json", "call_csd.m", "result.json"):
+        for name in ("request.json", "call_package.m", "result.json"):
             (temporary / name).unlink(missing_ok=True)
         temporary.rmdir()
 
+
+def _csd_request(divisor, csd_file):
+    """Проверяет параметры вызова csd_divider.
+
+    Второй аргумент не передаётся: используется точность из исходного .m-файла.
+    Вычисление CSD выполняется исключительно в MATLAB.
+    """
+    if not math.isfinite(divisor) or divisor <= 0:
+        raise ValueError("Делитель для csd_divider должен быть конечным и положительным.")
+    source = Path(csd_file) if csd_file else Path(__file__).with_name("csd_divider.m")
+    source = source.resolve()
+    if not source.is_file() or source.name != "csd_divider.m":
+        raise ValueError(f"Не найден файл csd_divider.m: {source}")
+
+    return {"divisor": divisor, "sourceDir": str(source.parent)}
+
+
+_CSD_SCRIPT = """addpath(request.sourceDir, '-begin');
+c = csd_divider(request.divisor);
+"""
+
+
+def matlab_csd_divider(divisor, matlab_exe=None, csd_file=None):
+    """Сохраняет возможность отдельного вызова нормировки."""
+    result = _run_matlab(_csd_request(divisor, csd_file), _CSD_SCRIPT, matlab_exe)
+    return _validate_csd(result)
+
+
+def _validate_csd(result):
     # MATLAB кодирует вектор из одного элемента как число: приводим его к списку.
     def integer(value, name):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or int(value) != value:
@@ -282,11 +300,103 @@ def matlab_csd_divider(divisor, matlab_exe=None, csd_file=None):
 
 
 # ---------------------------------------------------------------------------
+# Расчёт КИХ и MCM в той же сессии MATLAB, что и нормировка.
+# Записываем плоскости по строкам, сохраняя порядок операндов при любом размере.
+_FIR_SCRIPT = """addpath(request.firDir, '-begin');
+[hCOE, shift] = calc_cic_fir_coef(false, request.R, request.N, request.M);
+[~,~,~,~,~,w,mw,ow,n,s,slots,a,b,o,t] = gb_mcm_two(hCOE, [], request.Bout);
+p = struct('WIDTH',w,'MAX_WIDTH',mw,'O_WIDTH',ow,'NUM_COEF',n,...
+           'NUM_STAGES',s,'NUM_CALC',slots,'hCOE',hCOE,'shift',shift);
+p.PRE_COEF_ADD = reshape(permute(a,[2 1 3]),1,[]);
+p.PRE_COEF_SHIFT = reshape(permute(b,[2 1 3]),1,[]);
+p.OSHIFT = reshape(o.',1,[]);
+p.TARG_COEF = reshape(t.',1,[]);
+c.fir = p;
+"""
+
+
+def _package_parameters(N, R, M, Bout, divisor, matlab_exe, csd_file):
+    """Получает параметры КИХ всегда, а параметры CSD при включённой нормировке."""
+    folder = Path(__file__).resolve().parent
+    for name in ("calc_cic_fir_coef.m", "gb_mcm_two.m"):
+        if not (folder / name).is_file():
+            raise ValueError(f"Не найден файл {folder / name}")
+    request = dict(N=N, R=R, M=M, Bout=Bout, firDir=str(folder))
+    script = "c = struct();\n"
+    if divisor is not None:
+        request.update(_csd_request(divisor, csd_file))
+        script = _CSD_SCRIPT
+    result = _run_matlab(request, script + _FIR_SCRIPT, matlab_exe)
+    norm = _validate_csd(result) if divisor is not None else {
+        "fracBits": 0, "numTerms": 1, "powers": [0], "signs": [0]}
+    fir = result["fir"]
+    if fir["WIDTH"] != Bout or fir["O_WIDTH"] != Bout:
+        raise ValueError("Unexpected FIR input/output width")
+    return norm, format_fir_mcm(fir)
+
+
+def format_fir_mcm(data):
+    """Проверяет граф по hCOE и формирует восемь параметров пакета."""
+    scalars = ("MAX_WIDTH", "NUM_COEF", "NUM_STAGES", "NUM_CALC")
+    if any(type(data[k]) is not int or data[k] <= 0 for k in scalars):
+        raise ValueError("Invalid FIR dimensions")
+    num_stages, num_calc, count = (data[k] for k in ("NUM_STAGES", "NUM_CALC", "NUM_COEF"))
+    size = num_stages * num_calc
+
+    def vector(key, length):
+        values = data[key]
+        if not isinstance(values, list):
+            values = [values]
+        if len(values) != length or any(type(v) is not int for v in values):
+            raise ValueError(f"Invalid MATLAB array: {key}")
+        return values
+
+    add = vector("PRE_COEF_ADD", 2 * size)
+    pre = vector("PRE_COEF_SHIFT", 2 * size)
+    post = vector("OSHIFT", size)
+    target = vector("TARG_COEF", size)
+    taps = vector("hCOE", count)
+    # Адреса 0 и 1 обозначают ноль и вход x. Проверяем граф при x = 1.
+    nodes = [0, 1]
+    actual = [None] * count
+    for i, tap in enumerate(target):
+        value = 0
+        for j in (i, i + size):
+            address = add[j]
+            if abs(address) >= len(nodes) or pre[j] < 0:
+                raise ValueError(f"Invalid MCM operand at slot {i + 1}")
+            term = nodes[abs(address)] << pre[j]
+            value += -term if address < 0 else term
+        value = value << post[i] if post[i] >= 0 else value >> -post[i]
+        nodes.append(value)
+        if tap:
+            if not 1 <= tap <= count or actual[tap - 1] is not None:
+                raise ValueError(f"Invalid or duplicate tap {tap}")
+            actual[tap - 1] = value
+    if actual != taps:
+        raise ValueError("MCM graph does not reproduce hCOE")
+
+    def matrix(values, indent):
+        rows = ["'{" + ", ".join(map(str, values[i:i + num_calc])) + "}"
+                for i in range(0, size, num_calc)]
+        return "'{\n" + ",\n".join(indent + "    " + r for r in rows) + "\n" + indent + "}"
+
+    lines = ["    // Параметры КИХ-компенсатора и графа MCM"]
+    lines.extend(f"    localparam int {key} = {data[key]};" for key in scalars)
+    for name, values in (("PRE_COEF_ADD", add), ("PRE_COEF_SHIFT", pre)):
+        planes = [matrix(values[i:i + size], "        ") for i in (0, size)]
+        lines.append(f"    localparam int {name} [2][NUM_STAGES][NUM_CALC] = '{{\n        "
+                     + ",\n        ".join(planes) + "\n    };")
+    for name, values in (("OSHIFT", post), ("TARG_COEF", target)):
+        lines.append(f"    localparam int {name} [NUM_STAGES][NUM_CALC] = " + matrix(values, "    ") + ";")
+    return "\n".join(lines) + "\n"
+
+
 # Генератор пакета SystemVerilog
 # ---------------------------------------------------------------------------
 def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
                         mode1: bool = False, mode2: bool = False, mode3: bool = False,
-                        mode4: bool = False, mode5: int = 0, mode6: bool = False,
+                        mode5: int = 0, mode6: bool = False,
                         filename: str = "cic_parameters_pkg.sv",
                         package_name: str = "cic_parameters_pkg",
                         NUM_CHANNELS: int = 4, CHANNEL_FIFO_DEPTH: int = 16,
@@ -330,8 +440,8 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
         Полный текст сформированного пакета, который также записывается в файл.
     """
     # Единая обработка режимов для командной строки, интерактивного ввода и вызовов из модуля.
-    mode1, mode2, mode3, mode4, mode6 = (
-        parse_bool(value) for value in (mode1, mode2, mode3, mode4, mode6)
+    mode1, mode2, mode3, mode6 = (
+        parse_bool(value) for value in (mode1, mode2, mode3, mode6)
     )
     if type(mode5) is not int or mode5 not in (0, 1, 2):
         raise ValueError("ROUND_MODE must be an integer: 0, 1, or 2")
@@ -363,8 +473,8 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
     # Передаём делитель D: MATLAB возвращает CSD-представление 1/D.
     cic_gain = (R * M) ** N
     norm_divisor = cic_gain / (2.0 ** norm_scale)
-    norm = matlab_csd_divider(norm_divisor, matlab_exe, csd_file) if mode2 else {
-        "fracBits": 0, "numTerms": 1, "powers": [0], "signs": [0]}
+    norm, fir_block = _package_parameters(
+        N, R, M, Bout, norm_divisor if mode2 else None, matlab_exe, csd_file)
 
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -380,7 +490,7 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
     w("// количество стадий CIC фильтра, коэффициент децимации, задержка comb-секции,")
     w("// ---------------- РЕЖИМЫ: -----------------")
     w("// Выходной разрядности, округления, нормировки,")
-    w("// Hogenauer pruning, компенсации АЧХ, расширения полосы задерживания")
+    w("// Hogenauer pruning, компенсации АЧХ")
     w("// ---------------- ФУНКЦИИ: ----------------")
     w("// Коэффициент усиления CIC, прирост разрядности,")
     w("// полная внутренняя/выходная разрядность, ")
@@ -398,7 +508,6 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
     w(f"    localparam bit OUTPUT_MODE        = 1'b{int(mode1)}; // Полная/неполная выходная разрядность 1/0")
     w(f"    localparam bit NORMALIZE          = 1'b{int(mode2)}; // Наличие/отсутствие нормировки 1/0")
     w(f"    localparam bit PRUNING_EN         = 1'b{int(mode3)}; // наличие/отсутствие Hogenauer pruning 1/0")
-    w(f"    localparam bit STOPBAND_EXT       = 1'b{int(mode4)}; // наличие/отсутствие расширения полосы задерживания 1/0")
     w("")
     w(f"    localparam logic [1:0] ROUND_MODE = 2'd{mode5}; // режимы округления для приведения разрядности, 0 - усечение, 1 - к +inf, 2 - к нулю")
     w(f"    localparam bit COMP_AFR           = 1'b{int(mode6)}; // наличие/отсутствие КИХ-компенсации АЧХ 1/0")
@@ -446,6 +555,7 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
     w(f"    localparam int NORM_CSD_SHIFT [0:NORM_CSD_TERM_COUNT-1] = '{{{shifts_str}}}; // Коэффициенты CSD")
     w(f"    localparam bit NORM_CSD_NEGATIVE [0:NORM_CSD_TERM_COUNT-1] = '{{{signs_str}}}; // Знаки при слагаемых в CSD, 0 - \"+\", 1 - \"-\"")
     w("")
+    w(fir_block)
     w("endpackage")
 
     text = "\n".join(lines) + "\n"
@@ -464,7 +574,7 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
 # Интерфейс командной строки
 # ---------------------------------------------------------------------------
 
-BOOL_MODES = ("OUTPUT_MODE", "NORMALIZE", "PRUNING", "STOPBAND_EXT", "COMP_AFR")
+BOOL_MODES = ("OUTPUT_MODE", "NORMALIZE", "PRUNING", "COMP_AFR")
 PARAMETERS = {
     "N": (3, 2, 6),
     "R": (8, 2, 700),
@@ -670,7 +780,7 @@ def main():
         generate_sv_package(
             N=args.N, R=args.R, M=args.M, Bin=args.Bin, Bout=args.Bout,
             mode1=args.OUTPUT_MODE, mode2=args.NORMALIZE, mode3=args.PRUNING,
-            mode4=args.STOPBAND_EXT, mode5=args.ROUND_MODE, mode6=args.COMP_AFR,
+            mode5=args.ROUND_MODE, mode6=args.COMP_AFR,
             filename=args.out, package_name=args.pkg,
             NUM_CHANNELS=args.NUM_CHANNELS, CHANNEL_FIFO_DEPTH=args.CHANNEL_FIFO_DEPTH,
             LOAD_AWARE_ARB=args.LOAD_AWARE_ARB, ARB_AGE_LIMIT=args.ARB_AGE_LIMIT,

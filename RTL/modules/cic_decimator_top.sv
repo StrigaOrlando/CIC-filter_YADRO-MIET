@@ -54,6 +54,9 @@ module cic_decimator_top #(
     localparam int S_PRE = COMB_LAST_W - PRE_NORM_DATA_W      ;
 
     localparam int EFFECTIVE_WIDTH  = NORMALIZE ? IN_WIDTH : FULL_WIDTH               ;
+    localparam int NORM_KEEP_FRAC = (NORMALIZE && COMP_AFR && NORM_FRAC_BITS > 0)
+                                  ? ((NORM_FRAC_BITS < 2) ? NORM_FRAC_BITS : 2) : 0;
+    localparam int NORM_DATA_WIDTH = EFFECTIVE_WIDTH + NORM_KEEP_FRAC;
     localparam int COMP_OUT_WIDTH   = EFFECTIVE_WIDTH + COMP_GROWTH_W                 ;
     localparam int POST_COMP_WIDTH  = COMP_AFR ? COMP_OUT_WIDTH : EFFECTIVE_WIDTH     ;
     localparam int ACTUAL_OUT_WIDTH = (OUTPUT_MODE == 0) ? OUT_WIDTH : POST_COMP_WIDTH;
@@ -77,7 +80,7 @@ module cic_decimator_top #(
     logic signed [COMB_LAST_W-1:0] pre_norm_dout          ;
     logic pre_norm_vld                                    ;
     logic [TID_WIDTH-1:0] pre_norm_tid                    ;
-    logic signed [EFFECTIVE_WIDTH-1:0] norm_dout          ;
+    logic signed [NORM_DATA_WIDTH-1:0] norm_dout          ;
     logic norm_vld                                        ;
     logic [TID_WIDTH-1:0] norm_tid                        ;
     logic signed [POST_COMP_WIDTH-1:0] comp_dout          ;
@@ -267,9 +270,9 @@ module cic_decimator_top #(
         if (NORMALIZE) begin : gen_normalize
             cic_normalize #(
                 .IN_WIDTH     (PRE_NORM_DATA_W)    ,
-                .OUT_WIDTH    (IN_WIDTH)           ,
+                .OUT_WIDTH    (NORM_DATA_WIDTH)           ,
                 .ROUND_MODE   (ROUND_MODE)         ,
-                .FRAC_BITS    (NORM_FRAC_BITS)     ,
+                .FRAC_BITS    (NORM_FRAC_BITS-NORM_KEEP_FRAC)     ,
                 .TERM_COUNT   (NORM_CSD_TERM_COUNT),
                 .CSD_SHIFT    (NORM_CSD_SHIFT)     ,
                 .CSD_NEGATIVE (NORM_CSD_NEGATIVE)
@@ -294,10 +297,11 @@ module cic_decimator_top #(
     generate
         if (COMP_AFR) begin : gen_fir_comp
             cic_fir_comp #(
-                .IN_WIDTH        (EFFECTIVE_WIDTH)     ,
+                .IN_WIDTH        (NORM_DATA_WIDTH)     ,
                 .OUT_WIDTH       (COMP_OUT_WIDTH)      ,
                 .L               (COMP_L)              ,
                 .COEFF_FRAC_BITS (COMP_COEFF_FRAC_BITS),
+                .IN_FRAC_BITS    (NORM_KEEP_FRAC)      ,
                 .COEFF_Q         (COMP_COEFF_Q)        ,
                 .ROUND_MODE      (ROUND_MODE)          ,
                 .NUM_CHANNELS    (NUM_CHANNELS)        ,
@@ -326,7 +330,7 @@ module cic_decimator_top #(
             cic_round #(
                 .IN_WIDTH(EFFECTIVE_WIDTH),
             .OUT_WIDTH  (ACTUAL_OUT_WIDTH) ,
-            .ROUND_MODE (ROUND_MODE)
+            .ROUND_MODE (2)
         ) u_round (
                 .clk          (i_clk)              ,
                 .rst_n        (i_rst_n)            ,

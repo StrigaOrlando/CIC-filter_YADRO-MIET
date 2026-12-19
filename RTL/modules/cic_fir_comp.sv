@@ -6,7 +6,8 @@ module cic_fir_comp #(
     parameter int signed COEFF_Q [0:3] = '{256, -64, 1, 4}                             ,
     parameter int NUM_CHANNELS         = 1                                             ,
     parameter int TID_WIDTH            = (NUM_CHANNELS <= 1) ? 1 : $clog2(NUM_CHANNELS),
-    parameter int ROUND_MODE           = 0
+    parameter int ROUND_MODE           = 0                                             ,
+    parameter int IN_FRAC_BITS         = 0
 ) (
     input  logic                            clk          ,
     input  logic                            rst_n        ,
@@ -21,6 +22,7 @@ module cic_fir_comp #(
 
     localparam int HALF_TAPS = (L - 1) / 2  ; // Количество пар симметричных отсчётов
     localparam int N_TERMS   = HALF_TAPS + 1; // Количество независимых коэффициентов
+    localparam int SCALE_SHIFT = COEFF_FRAC_BITS + IN_FRAC_BITS;
     localparam int SYM_WIDTH = IN_WIDTH + 1 ; // Разрядность суммы пары отсчётов
 
 // Максимальный сдвиг среди коэффициентов
@@ -40,6 +42,7 @@ module cic_fir_comp #(
 
     localparam int MAX_COEFF_SHIFT = calc_max_coeff_shift();
     localparam int ACC_WIDTH       = SYM_WIDTH + MAX_COEFF_SHIFT + $clog2(N_TERMS) + 1; // Внутренняя разрядность КИХ
+    localparam int ADJ_WIDTH = (ACC_WIDTH+1 > SCALE_SHIFT+2) ? ACC_WIDTH+1 : SCALE_SHIFT+2;
 
     // Отдельная линия задержки КИХ для каждого TID
     logic signed [IN_WIDTH  - 1 : 0] delay_q_ff [0:NUM_CHANNELS-1][0:L-2];
@@ -47,8 +50,8 @@ module cic_fir_comp #(
     logic signed [SYM_WIDTH - 1 : 0] sym_data [0:HALF_TAPS]              ;
     logic signed [ACC_WIDTH - 1 : 0] coeff_term [0:HALF_TAPS]            ;
     logic signed [ACC_WIDTH - 1 : 0] sum_stage [0:HALF_TAPS]             ;
-    logic signed [ACC_WIDTH - 1 : 0] scaled_sum                          ;
-    logic signed [ACC_WIDTH - 1 : 0] floor_value                         ;
+    logic signed [ADJ_WIDTH-1 : 0] scaled_sum                            ;
+    logic signed [ADJ_WIDTH-1 : 0] floor_value                           ;
     logic fractional_nonzero                                             ;
     logic signed [OUT_WIDTH - 1 : 0] resized_sum                         ;
     logic [TID_WIDTH - 1 : 0] state_tid                                  ;
@@ -122,34 +125,50 @@ module cic_fir_comp #(
         end
     endgenerate
 
-// Удаление добавленного масштаба коэффициентов
-    assign floor_value = $signed(sum_stage[HALF_TAPS]) >>> COEFF_FRAC_BITS;
+// Удаление масштаба коэффициентов и сохранённых дробных разрядов входа
+    localparam int RES_W = (SCALE_SHIFT > 0) ? SCALE_SHIFT + 1 : 1;
+    
+    logic signed [ADJ_WIDTH-1:0] adjusted_sum;
+    logic signed [ADJ_WIDTH-1:0] raw_extended;
+    logic round_increment                    ;
+    
+    assign raw_extended = $signed(sum_stage[HALF_TAPS]);
+    
+    generate
+        if (SCALE_SHIFT > 0) begin : gen_residue
+            logic signed [RES_W-1:0] residue [0:NUM_CHANNELS-1];
+            logic signed [ADJ_WIDTH-1:0] residue_ext           ;
+            logic signed [RES_W-1:0] residue_next              ;
+            
+            assign residue_ext = $signed(residue[state_tid])                               ;
+            assign adjusted_sum = raw_extended + residue_ext                               ;
+            assign residue_next = $signed({round_increment, adjusted_sum[SCALE_SHIFT-1:0]});
+            
+            always_ff @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    for (int c=0; c<NUM_CHANNELS; c++) residue[c] <= '0;
+                end else if (i_din_valid) begin
+                    residue[state_tid] <= residue_next;
+                end
+            end
+        end else begin : gen_no_residue
+            assign adjusted_sum = raw_extended;
+        end
+    endgenerate
+    assign floor_value = adjusted_sum >>> SCALE_SHIFT;
 
     generate
-        if (COEFF_FRAC_BITS > 0) begin : gen_fractional
-            localparam int FRAC_W = (COEFF_FRAC_BITS < ACC_WIDTH)
-                                  ? COEFF_FRAC_BITS : ACC_WIDTH;
-
-            assign fractional_nonzero = |sum_stage[HALF_TAPS][FRAC_W-1:0];
+        if (SCALE_SHIFT > 0) begin : gen_fractional
+            assign fractional_nonzero = |adjusted_sum[SCALE_SHIFT-1:0];
         end else begin : gen_integer
             assign fractional_nonzero = 1'b0;
         end
     endgenerate
 
 // Округление согласно выбранному режиму
-    always_comb begin
-        scaled_sum = floor_value;
-
-        case (ROUND_MODE)
-            1: if (fractional_nonzero)
-                   scaled_sum = floor_value + ACC_WIDTH'(1);
-
-            2: if (sum_stage[HALF_TAPS][ACC_WIDTH-1] && fractional_nonzero)
-                   scaled_sum = floor_value + ACC_WIDTH'(1);
-
-            default: ;
-        endcase
-    end
+    assign round_increment = fractional_nonzero &&
+        ((ROUND_MODE == 1) || ((ROUND_MODE == 2) && adjusted_sum[ADJ_WIDTH-1]));
+    assign scaled_sum = floor_value + $signed({{(ADJ_WIDTH-1){1'b0}}, round_increment});
 
 // Приведение к выходгой разрядности
     assign resized_sum = $signed(scaled_sum);

@@ -151,6 +151,7 @@ function [Bj, accum_width, info] = cic_calc_pruning(cfg)
     half_log_6_over_N = 0.5 * log2(6 / N);
     Bj = max(0, floor(minus_log2_F(1:2*N) + log2_noise_std + half_log_6_over_N));
     Bj(end+1) = trunc_bits;
+    Bj(1) = 0;
     accum_width = full_width - Bj;
     accum_width(end) = Bout;
 

@@ -379,7 +379,12 @@ function [y_out, info, tid_out] = cic_golden_fixed(x_in, cfg, tid_in)
     % FIR-компенсация
     % ============================================================
 
-    if cfg.COMP_AFR
+    if cfg.COMP_AFR == 2
+        [y_comp, comp_info] = cic_fir_mcm_fixed(y_for_comp, fir_input_width, cfg, tid_out);
+        info.fir_before_resize = comp_info.before_resize;
+        comp_width = comp_info.output_width;
+        info.comp_acc_width = comp_info.acc_width;
+    elseif cfg.COMP_AFR == 1
 
         [y_comp, comp_info] = cic_fir_comp_fixed( ...
                 y_for_comp, ...

@@ -172,14 +172,14 @@ function cfg = cic_validate_cfg(cfg)
     % ============================================================
 
     if ~isfield(cfg, "COMP_AFR")
-        cfg.COMP_AFR = false;
+        cfg.COMP_AFR = 0;
     end
 
-    assert( ...
-        islogical(cfg.COMP_AFR) || isnumeric(cfg.COMP_AFR), ...
-        "COMP_AFR должен быть true/false");
+    assert((islogical(cfg.COMP_AFR) || isnumeric(cfg.COMP_AFR)) && ...
+        isscalar(cfg.COMP_AFR) && ismember(cfg.COMP_AFR, [0, 1, 2]), ...
+        "COMP_AFR должен быть равен 0, 1 или 2");
 
-    cfg.COMP_AFR = logical(cfg.COMP_AFR);
+    cfg.COMP_AFR = double(cfg.COMP_AFR);
 
 
     if ~isfield(cfg, "COMP_L")

@@ -24,6 +24,21 @@ function cfg = cic_read_package(filename)
         cfg.(fields{k}) = get_parameter(source, fields{k});
     end
     cfg.ACCUM_WIDTH = get_parameter(source, 'AccumWidth');
+    if cfg.COMP_AFR == 2
+        fields = {'FIR_MAX_WIDTH', 'FIR_OUT_SHIFT', 'FIR_NUM_COEF', ...
+            'FIR_NUM_STAGES', 'FIR_NUM_CALC'};
+        for k = 1:numel(fields)
+            cfg.(fields{k}) = get_parameter(source, fields{k});
+        end
+
+        cfg.FIR_OUT_WIDTH = cfg.FIR_MAX_WIDTH - cfg.FIR_OUT_SHIFT;
+        n_stages = cfg.FIR_NUM_STAGES;
+        n_calc = cfg.FIR_NUM_CALC;
+        cfg.FIR_PRE_COEF_ADD = read_mcm_array(source, 'FIR_PRE_COEF_ADD', n_stages, n_calc, 2);
+        cfg.FIR_PRE_COEF_SHIFT = read_mcm_array(source, 'FIR_PRE_COEF_SHIFT', n_stages, n_calc, 2);
+        cfg.FIR_OSHIFT = read_mcm_array(source, 'FIR_OSHIFT', n_stages, n_calc, 1);
+        cfg.FIR_TARG_COEF = read_mcm_array(source, 'FIR_TARG_COEF', n_stages, n_calc, 1);
+    end
     cfg.PACKAGE_FILE = char(filename);
     cfg = cic_validate_cfg(cfg);
 
@@ -58,4 +73,23 @@ function value = get_parameter(source, name)
         end
     end
     assert(all(isfinite(value) & value == fix(value)), "Параметр %s должен содержать целые константы", name);
+end
+
+function value = read_mcm_array(source, name, n_stages, n_calc, n_planes)
+    pattern = ['\<localparam\s+[^;]*?\<', name, ...
+        '\s*(?:\[[^\]]+\]\s*)+=\s*([^;]+);'];
+    matched = regexp(source, pattern, 'tokens', 'once');
+    assert(~isempty(matched), "Не найден массив %s", name);
+
+    flat = erase(string(matched{1}), ["'", "{", "}"]);
+    numbers = str2double(split(flat, ","));
+    assert(numel(numbers) == n_planes * n_stages * n_calc && ...
+        all(isfinite(numbers) & numbers == fix(numbers)), ...
+        "Неверные размер или содержимое массива %s", name);
+
+    if n_planes == 1
+        value = reshape(numbers, n_calc, n_stages).';
+    else
+        value = permute(reshape(numbers, n_calc, n_stages, n_planes), [3, 2, 1]);
+    end
 end

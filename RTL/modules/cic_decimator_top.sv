@@ -271,7 +271,7 @@ module cic_decimator_top #(
             cic_normalize #(
                 .IN_WIDTH     (PRE_NORM_DATA_W)              ,
                 .OUT_WIDTH    (NORM_DATA_WIDTH)              ,
-                .ROUND_MODE   (ROUND_MODE)                   ,
+                .ROUND_MODE   (2)                            ,
                 .FRAC_BITS    (NORM_FRAC_BITS-NORM_KEEP_FRAC),
                 .TERM_COUNT   (NORM_CSD_TERM_COUNT)          ,
                 .CSD_SHIFT    (NORM_CSD_SHIFT)               ,

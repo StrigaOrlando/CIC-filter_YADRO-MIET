@@ -55,8 +55,7 @@ function [y_out, info, tid_out] = cic_golden_fixed(x_in, cfg, tid_in)
 
     if cfg.PRUNING_EN
 
-        [Bj, accum_width, pruning_info] = ...
-            cic_calc_pruning(cfg);
+        [Bj, accum_width, pruning_info] = cic_calc_pruning(cfg);
 
     else
 
@@ -339,16 +338,18 @@ function [y_out, info, tid_out] = cic_golden_fixed(x_in, cfg, tid_in)
     % Нормировка
     % ============================================================
 
+    norm_keep_frac = 0;
     if cfg.NORMALIZE
         norm_gain = info.gain / 2^total_scale_shift;
         [y_norm, norm_info] = cic_normalize_fixed(y_pre_norm, pre_norm_width, cfg, norm_gain);
+        norm_keep_frac = norm_info.keep_frac;
         effective_width = cfg.IN_WIDTH;
         info.NORM_FRAC_BITS = norm_info.NORM_FRAC_BITS;
         info.NORM_CSD_TERM_COUNT = norm_info.NORM_CSD_TERM_COUNT;
         info.NORM_CSD_SHIFT = norm_info.NORM_CSD_SHIFT;
         info.NORM_CSD_NEGATIVE = norm_info.NORM_CSD_NEGATIVE;
         info.norm_acc_width = norm_info.acc_width;
-        info.normalization_shift = norm_info.NORM_FRAC_BITS;
+        info.normalization_shift = norm_info.NORM_FRAC_BITS - norm_keep_frac;
     else
         norm_gain = 1;
         effective_width = info.full_width;
@@ -367,9 +368,9 @@ function [y_out, info, tid_out] = cic_golden_fixed(x_in, cfg, tid_in)
     % Подготовка входа FIR
     % ============================================================
 
-    y_for_comp = cic_wrap_signed( ...
-        y_norm, ...
-        effective_width);
+    fir_input_width = effective_width + norm_keep_frac;
+    y_for_comp = cic_wrap_signed(y_norm, fir_input_width);
+    cfg.FIR_INPUT_FRAC_BITS = norm_keep_frac;
 
     info.before_compensation = y_for_comp;
 
@@ -380,11 +381,11 @@ function [y_out, info, tid_out] = cic_golden_fixed(x_in, cfg, tid_in)
 
     if cfg.COMP_AFR
 
-        [y_comp, comp_info] = ...
-            cic_fir_comp_fixed( ...
+        [y_comp, comp_info] = cic_fir_comp_fixed( ...
                 y_for_comp, ...
-                effective_width, ...
+                fir_input_width, ...
                 cfg, tid_out);
+        info.fir_before_resize = comp_info.before_resize;
 
         comp_width = ...
             comp_info.output_width;
@@ -465,7 +466,7 @@ function [y_out, info, tid_out] = cic_golden_fixed(x_in, cfg, tid_in)
                 y_effective, ...
                 effective_width, ...
                 cfg.OUT_WIDTH, ...
-                cfg.ROUND_MODE);
+                "fix");
 
             info.output_width = ...
                 cfg.OUT_WIDTH;

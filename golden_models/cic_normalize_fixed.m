@@ -16,6 +16,11 @@ function [y, info] = cic_normalize_fixed(x, in_width, cfg, divisor)
         negative = logical(c.signs(:).');
     end
 
+    keep_frac = 0;
+    if cfg.COMP_AFR
+        keep_frac = min(2, frac_bits);
+    end
+
     terms = numel(shifts);
     acc_width = max(in_width + max(shifts) + ceil(log2(terms)) + 2, ...
         frac_bits + cfg.IN_WIDTH + 2);
@@ -37,9 +42,10 @@ function [y, info] = cic_normalize_fixed(x, in_width, cfg, divisor)
             end
             acc = acc + term;
         end
-        scaled = cic_shift_round(acc, frac_bits, cfg.ROUND_MODE);
+        scaled = cic_shift_round(acc, frac_bits - keep_frac, "fix");
     end
-    y = cic_wrap_signed(scaled, cfg.IN_WIDTH);
+    y = cic_wrap_signed(scaled, cfg.IN_WIDTH + keep_frac);
+    info.keep_frac = keep_frac;
     info.NORM_FRAC_BITS = frac_bits;
     info.NORM_CSD_TERM_COUNT = terms;
     info.NORM_CSD_SHIFT = shifts;

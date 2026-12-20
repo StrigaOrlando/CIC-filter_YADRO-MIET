@@ -6,15 +6,5 @@ function write_vector_txt(filename, v)
 %
 % Такой формат удобно читать в testbench через fscanf.
 
-    fid = fopen(filename, 'w');
-
-    if fid < 0
-        error("Не удалось открыть файл: %s", filename);
-    end
-
-    cleanup = onCleanup(@() fclose(fid));
-
-    for i = 1:length(v)
-        fprintf(fid, '%d\n', v(i));
-    end
+    write_sample_file(filename, v(:));
 end

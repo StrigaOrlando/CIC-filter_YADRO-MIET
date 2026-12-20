@@ -2,7 +2,7 @@ function cfg = cic_validate_cfg(cfg)
 % CIC_VALIDATE_CFG Проверка параметров модели CIC-фильтра.
 %
 % Проверяются:
-%   IN_WIDTH: 10..20
+%   IN_WIDTH: 2..20
 %   R: 2..700
 %   N: 2..6
 %   M: 1 или 2
@@ -72,19 +72,19 @@ function cfg = cic_validate_cfg(cfg)
     % ============================================================
 
     assert( ...
-        cfg.IN_WIDTH >= 10 && cfg.IN_WIDTH <= 20, ...
-        "IN_WIDTH должен быть в диапазоне 10..20");
+        isscalar(cfg.IN_WIDTH) && fix(cfg.IN_WIDTH) == cfg.IN_WIDTH && cfg.IN_WIDTH >= 2 && cfg.IN_WIDTH <= 20, ...
+        "IN_WIDTH должен быть в диапазоне 2..20");
 
     assert( ...
-        cfg.OUT_WIDTH >= 1, ...
+        isscalar(cfg.OUT_WIDTH) && fix(cfg.OUT_WIDTH) == cfg.OUT_WIDTH && cfg.OUT_WIDTH >= 1, ...
         "OUT_WIDTH должен быть положительным");
 
     assert( ...
-        cfg.R >= 2 && cfg.R <= 700, ...
+        isscalar(cfg.R) && fix(cfg.R) == cfg.R && cfg.R >= 2 && cfg.R <= 700, ...
         "R должен быть в диапазоне 2..700");
 
     assert( ...
-        cfg.N >= 2 && cfg.N <= 6, ...
+        isscalar(cfg.N) && fix(cfg.N) == cfg.N && cfg.N >= 2 && cfg.N <= 6, ...
         "N должен быть в диапазоне 2..6");
 
     assert( ...
@@ -123,6 +123,12 @@ function cfg = cic_validate_cfg(cfg)
         "NORMALIZE должен быть true/false");
 
     cfg.NORMALIZE = logical(cfg.NORMALIZE);
+    if ~isfield(cfg, "PRUNING_EN")
+        cfg.PRUNING_EN = false;
+    end
+    validateattributes(cfg.PRUNING_EN, {'numeric','logical'}, {'scalar','real','finite'});
+    assert(ismember(cfg.PRUNING_EN, [0, 1]), "PRUNING_EN должен быть true/false");
+    cfg.PRUNING_EN = logical(cfg.PRUNING_EN);
 
 
     % ============================================================
@@ -166,14 +172,14 @@ function cfg = cic_validate_cfg(cfg)
     % ============================================================
 
     if ~isfield(cfg, "COMP_AFR")
-        cfg.COMP_AFR = false;
+        cfg.COMP_AFR = 0;
     end
 
-    assert( ...
-        islogical(cfg.COMP_AFR) || isnumeric(cfg.COMP_AFR), ...
-        "COMP_AFR должен быть true/false");
+    assert((islogical(cfg.COMP_AFR) || isnumeric(cfg.COMP_AFR)) && ...
+        isscalar(cfg.COMP_AFR) && ismember(cfg.COMP_AFR, [0, 1, 2]), ...
+        "COMP_AFR должен быть равен 0, 1 или 2");
 
-    cfg.COMP_AFR = logical(cfg.COMP_AFR);
+    cfg.COMP_AFR = double(cfg.COMP_AFR);
 
 
     if ~isfield(cfg, "COMP_L")
@@ -284,43 +290,26 @@ function cfg = cic_validate_cfg(cfg)
 
 
     % ============================================================
-    % Проверка коэффициента нормировки после PRE_NORM
+    % Число каналов
     % ============================================================
 
-    if cfg.NORMALIZE
-
-        if cfg.PRE_NORM_WIDTH > 0
-            pre_norm_width = cfg.PRE_NORM_WIDTH;
-        else
-            pre_norm_width = full_width;
-        end
-
-        pre_norm_shift = full_width - pre_norm_width;
-
-        norm_gain = floor(gain / 2^pre_norm_shift);
-
-        assert( ...
-            norm_gain >= 1, ...
-            "После PRE_NORM коэффициент нормировки стал меньше 1");
-
-        % В текущем RTL:
-        % NORM_GAIN = GAIN >> PRE_NORM_SHIFT
-        %
-        % Если GAIN не делится на 2^PRE_NORM_SHIFT без остатка,
-        % часть масштаба теряется.
-        if mod(gain, 2^pre_norm_shift) ~= 0
-
-            warning( ...
-                "GAIN=%d не делится точно на 2^PRE_NORM_SHIFT=%d. " + ...
-                "NORM_GAIN будет усечён до %d, как в текущем RTL.", ...
-                gain, ...
-                2^pre_norm_shift, ...
-                norm_gain);
-
-        end
-
+    if ~isfield(cfg, "NUM_CHANNELS")
+        cfg.NUM_CHANNELS = 1;
     end
+    validateattributes(cfg.NUM_CHANNELS, {'numeric'}, {'scalar','real','finite','integer','positive'});
 
+    % CSD-параметры можно передать напрямую из package
+    norm_fields = {'NORM_FRAC_BITS', 'NORM_CSD_TERM_COUNT', 'NORM_CSD_SHIFT', 'NORM_CSD_NEGATIVE'};
+    present = isfield(cfg, norm_fields);
+    assert(~any(present) || all(present), "Задайте все четыре CSD-параметра или ни одного");
+
+    if all(present)
+        validateattributes(cfg.NORM_FRAC_BITS, {'numeric'}, {'scalar','real','finite','integer','nonnegative'});
+        validateattributes(cfg.NORM_CSD_TERM_COUNT, {'numeric'}, {'scalar','real','finite','integer','positive'});
+        validateattributes(cfg.NORM_CSD_SHIFT, {'numeric'}, {'vector','real','finite','integer','nonnegative','numel',cfg.NORM_CSD_TERM_COUNT});
+        validateattributes(cfg.NORM_CSD_NEGATIVE, {'numeric','logical'}, {'vector','real','numel',cfg.NORM_CSD_TERM_COUNT});
+        assert(all(ismember(cfg.NORM_CSD_NEGATIVE, [0, 1])), "CSD_NEGATIVE должен содержать 0 или 1");
+    end
 
     % ============================================================
     % Фаза децимации

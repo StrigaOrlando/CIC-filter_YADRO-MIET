@@ -19,21 +19,7 @@ function y = cic_round_output(x_full, full_width, out_width, round_mode)
         return;
     end
 
-    scale = 2^shift;
-
-    switch round_mode
-        case "trunc"
-            y = floor(x_full / scale);
-
-        case "ceil"
-            y = ceil(x_full / scale);
-
-        case "fix"
-            y = fix(x_full / scale);
-
-        otherwise
-            error("Неизвестный режим округления: %s", round_mode);
-    end
+    y = cic_shift_round(x_full, shift, round_mode);
 
     y = cic_wrap_signed(y, out_width);
 end

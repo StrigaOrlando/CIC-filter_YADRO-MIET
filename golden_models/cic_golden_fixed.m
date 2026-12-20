@@ -1,5 +1,7 @@
-function [y_out, info] = cic_golden_fixed(x_in, cfg)
+function [y_out, info, tid_out] = cic_golden_fixed(x_in, cfg, tid_in)
 % CIC_GOLDEN_FIXED Эталонная fixed-point модель CIC-дециматора.
+% tid_in — TID принятых входных отсчётов (0..NUM_CHANNELS-1)
+% tid_out — TID выходных отсчётов в порядке обслуживания общего тракта
 %
 % Структура:
 %   вход
@@ -22,6 +24,13 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
 
 
     cfg = cic_validate_cfg(cfg);
+
+    if nargin < 3
+        tid_in = [];
+    end
+    tid_in = cic_validate_tids(tid_in, numel(x_in), cfg.NUM_CHANNELS);
+    info.input_tid = tid_in;
+    info.num_channels = cfg.NUM_CHANNELS;
 
     R = cfg.R;
     M = cfg.M;
@@ -46,8 +55,7 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
 
     if cfg.PRUNING_EN
 
-        [Bj, accum_width, pruning_info] = ...
-            cic_calc_pruning(cfg);
+        [Bj, accum_width, pruning_info] = cic_calc_pruning(cfg);
 
     else
 
@@ -63,6 +71,9 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
         pruning_info = struct();
 
     end
+
+    assert(all(accum_width(1:2*N) <= 53) && info.full_width <= 53, ...
+        "Разрядность CIC превышает точную целочисленную арифметику double (53 бита)");
 
     info.Bj = Bj;
     info.accum_width = accum_width;
@@ -84,7 +95,7 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     % Интеграторы
     % ============================================================
 
-    int_states = zeros(N, 1);
+    int_states = zeros(N, cfg.NUM_CHANNELS);
 
     % Сохраняем выход каждой стадии отдельно
     int_stage_data = cell(N, 1);
@@ -97,6 +108,7 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     for i = 1:length(x)
 
         sample = x(i);
+        channel = tid_in(i) + 1;
 
         % До первого интегратора масштаб исходный:
         % ни одного LSB ещё не удалено.
@@ -110,17 +122,8 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
             % перед данной стадией
             delta_B = current_B - previous_B;
 
-            if delta_B < 0
-                error( ...
-                    "Некорректный pruning: Bj уменьшается между стадиями.");
-            end
-
-            if delta_B > 0
-
-                % Здесь важна именно разница Bj между стадиями.
-                sample = floor(sample / 2^delta_B);
-
-            end
+            % При уменьшении Bj RTL выполняет обратный сдвиг влево
+            sample = floor(sample / 2^delta_B);
 
             % Приведение к ширине текущего аккумулятора
             sample = cic_wrap_signed( ...
@@ -128,11 +131,11 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
                 accum_width(st));
 
             % Интегратор
-            int_states(st) = cic_wrap_signed( ...
-                int_states(st) + sample, ...
+            int_states(st, channel) = cic_wrap_signed( ...
+                int_states(st, channel) + sample, ...
                 accum_width(st));
 
-            sample = int_states(st);
+            sample = int_states(st, channel);
 
             int_stage_data{st}(i) = sample;
 
@@ -165,7 +168,22 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
         "DECIMATION_PHASE должен быть в диапазоне 1..R");
 
 
-    y_dec = y_int(decimation_phase:R:end);
+    % Каждый канал имеет собственный счётчик фазы децимации
+    phase_count = zeros(cfg.NUM_CHANNELS, 1);
+    decimated = false(size(x));
+    for i = 1:numel(x)
+        channel = tid_in(i) + 1;
+        phase_count(channel) = phase_count(channel) + 1;
+        decimated(i) = phase_count(channel) == decimation_phase;
+        if phase_count(channel) == R
+            phase_count(channel) = 0;
+        end
+    end
+
+    y_dec = y_int(decimated);
+    tid_out = tid_in(decimated);
+    info.output_tid = tid_out;
+    info.decimated_input_indices = find(decimated);
 
     info.after_decimator = y_dec;
     info.decimation_phase = decimation_phase;
@@ -192,27 +210,8 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
 
         delta_B = current_B - previous_B;
 
-        if delta_B < 0
-            error( ...
-                "Некорректный pruning: Bj уменьшается между стадиями.");
-        end
-
-
-        % --------------------------------------------------------
-        % Удаление дополнительных LSB перед comb
-        % --------------------------------------------------------
-
-        if delta_B > 0
-
-            stage_input = floor( ...
-                y_comb / 2^delta_B);
-
-        else
-
-            stage_input = y_comb;
-
-        end
-
+        % Выравнивание масштаба между каскадами
+        stage_input = floor(y_comb / 2^delta_B);
 
         stage_width = accum_width(stage_index);
 
@@ -225,7 +224,7 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
         % Comb
         % --------------------------------------------------------
 
-        delay_line = zeros(M, 1);
+        delay_line = zeros(M, cfg.NUM_CHANNELS);
 
         stage_out = zeros(size(stage_input));
 
@@ -233,16 +232,15 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
         for i = 1:length(stage_input)
 
             current = stage_input(i);
+            channel = tid_out(i) + 1;
 
-            delayed = delay_line(end);
+            delayed = delay_line(end, channel);
 
             stage_out(i) = cic_wrap_signed( ...
                 current - delayed, ...
                 stage_width);
 
-            delay_line = [ ...
-                current; ...
-                delay_line(1:end-1)];
+            delay_line(:, channel) = [current; delay_line(1:end-1, channel)];
 
         end
 
@@ -286,6 +284,8 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     % ============================================================
 
     current_width = cic_output_width;
+    assert(~cfg.NORMALIZE || cfg.PRE_NORM_WIDTH <= current_width, ...
+        "PRE_NORM_WIDTH превышает ширину последнего comb");
 
     if cfg.NORMALIZE && ...
             cfg.PRE_NORM_WIDTH > 0 && ...
@@ -338,44 +338,24 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     % Нормировка
     % ============================================================
 
+    norm_keep_frac = 0;
     if cfg.NORMALIZE
-
-        norm_gain = floor( ...
-            info.gain / 2^total_scale_shift);
-
-        if norm_gain < 1
-            error( ...
-                "После pruning/PRE_NORM коэффициент нормировки стал меньше 1.");
-        end
-
-
-        % SystemVerilog signed division округляет к нулю
-        y_norm = fix( ...
-            y_pre_norm / norm_gain);
-
-
-        y_norm = cic_wrap_signed( ...
-            y_norm, ...
-            pre_norm_width);
-
-
-        % После нормировки полезная разрядность
-        % соответствует входной разрядности CIC.
-        effective_width = ...
-            info.full_width - ...
-            info.growth_width;
-
+        norm_gain = info.gain / 2^total_scale_shift;
+        [y_norm, norm_info] = cic_normalize_fixed(y_pre_norm, pre_norm_width, cfg, norm_gain);
+        norm_keep_frac = norm_info.keep_frac;
+        effective_width = cfg.IN_WIDTH;
+        info.NORM_FRAC_BITS = norm_info.NORM_FRAC_BITS;
+        info.NORM_CSD_TERM_COUNT = norm_info.NORM_CSD_TERM_COUNT;
+        info.NORM_CSD_SHIFT = norm_info.NORM_CSD_SHIFT;
+        info.NORM_CSD_NEGATIVE = norm_info.NORM_CSD_NEGATIVE;
+        info.norm_acc_width = norm_info.acc_width;
+        info.normalization_shift = norm_info.NORM_FRAC_BITS - norm_keep_frac;
     else
-
         norm_gain = 1;
-
-        y_norm = y_pre_norm;
-
-        effective_width = ...
-            pre_norm_width;
-
+        effective_width = info.full_width;
+        y_norm = cic_wrap_signed(y_comb * 2^cic_pruning_shift, effective_width);
+        info.normalization_shift = 0;
     end
-
 
     info.norm_gain = norm_gain;
 
@@ -388,9 +368,9 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     % Подготовка входа FIR
     % ============================================================
 
-    y_for_comp = cic_wrap_signed( ...
-        y_norm, ...
-        effective_width);
+    fir_input_width = effective_width + norm_keep_frac;
+    y_for_comp = cic_wrap_signed(y_norm, fir_input_width);
+    cfg.FIR_INPUT_FRAC_BITS = norm_keep_frac;
 
     info.before_compensation = y_for_comp;
 
@@ -399,13 +379,18 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     % FIR-компенсация
     % ============================================================
 
-    if cfg.COMP_AFR
+    if cfg.COMP_AFR == 2
+        [y_comp, comp_info] = cic_fir_mcm_fixed(y_for_comp, fir_input_width, cfg, tid_out);
+        info.fir_before_resize = comp_info.before_resize;
+        comp_width = comp_info.output_width;
+        info.comp_acc_width = comp_info.acc_width;
+    elseif cfg.COMP_AFR == 1
 
-        [y_comp, comp_info] = ...
-            cic_fir_comp_fixed( ...
+        [y_comp, comp_info] = cic_fir_comp_fixed( ...
                 y_for_comp, ...
-                effective_width, ...
-                cfg);
+                fir_input_width, ...
+                cfg, tid_out);
+        info.fir_before_resize = comp_info.before_resize;
 
         comp_width = ...
             comp_info.output_width;
@@ -486,7 +471,7 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
                 y_effective, ...
                 effective_width, ...
                 cfg.OUT_WIDTH, ...
-                cfg.ROUND_MODE);
+                "fix");
 
             info.output_width = ...
                 cfg.OUT_WIDTH;
@@ -508,7 +493,9 @@ function [y_out, info] = cic_golden_fixed(x_in, cfg)
     % Графики
     % ============================================================
 
-    if cfg.PLOT_ENABLE
+    if cfg.PLOT_ENABLE && cfg.NUM_CHANNELS > 1
+        warning("Графики отдельных стадий доступны для одноканального запуска");
+    elseif cfg.PLOT_ENABLE
         cic_plot_debug( ...
             x, ...
             y_out, ...

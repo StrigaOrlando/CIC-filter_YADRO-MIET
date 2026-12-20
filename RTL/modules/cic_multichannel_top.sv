@@ -175,12 +175,12 @@ module cic_load_aware_arbiter #(
                 assign rr_after = (TID_WIDTH'(c) >= rr_ptr_ff);
 
                 if (REGISTER_KEYS) begin : gen_registered
-                    logic [LEVEL_WIDTH-1:0] level_no_read  ;
-                    logic [LEVEL_WIDTH-1:0] level_read     ;
-                    logic [AGE_WIDTH-1:0]   age_no_read    ;
-                    logic [KEY_WIDTH-2:0]   key_no_read    ;
-                    logic [KEY_WIDTH-2:0]   key_read       ;
-                    logic [KEY_WIDTH-2:0]   priority_ff    ;
+                    logic [LEVEL_WIDTH-1:0] level_no_read;
+                    logic [LEVEL_WIDTH-1:0] level_read   ;
+                    logic [AGE_WIDTH-1:0]   age_no_read  ;
+                    logic [KEY_WIDTH-2:0]   key_no_read  ;
+                    logic [KEY_WIDTH-2:0]   key_read     ;
+                    logic [KEY_WIDTH-2:0]   priority_ff  ;
 
                     // Расчёт приоритета следующего такта для обоих вариантов чтения
                     assign level_no_read = i_write[c] ? i_level[c] + 1'b1 : i_level[c];
@@ -267,14 +267,18 @@ module cic_multichannel_top #(
     parameter int AGE_LIMIT      = cic_parameters_pkg::ARB_AGE_LIMIT             ,
     parameter int HIGH_WATERMARK = cic_parameters_pkg::ARB_HIGH_WATERMARK        ,
 
+    parameter int FULL_FIR_GROWTH_W =
+        ((cic_parameters_pkg::FIR_OUT_WIDTH > cic_parameters_pkg::OUT_WIDTH)
+         ? cic_parameters_pkg::FIR_OUT_WIDTH - cic_parameters_pkg::OUT_WIDTH : 0) + 1,
     parameter int TDATA_OUT_W =
         (((cic_parameters_pkg::OUTPUT_MODE == 0
             ? cic_parameters_pkg::OUT_WIDTH
             : ((cic_parameters_pkg::NORMALIZE
                 ? cic_parameters_pkg::IN_WIDTH
                 : cic_parameters_pkg::FULL_WIDTH)
-               + (cic_parameters_pkg::COMP_AFR
-                   ? cic_parameters_pkg::COMP_GROWTH_W : 0))) + 7) / 8) * 8
+               + (cic_parameters_pkg::COMP_AFR == 2
+                   ? FULL_FIR_GROWTH_W : (cic_parameters_pkg::COMP_AFR == 1
+                   ? cic_parameters_pkg::COMP_GROWTH_W : 0)))) + 7) / 8) * 8
 ) (
     input  logic                                              i_clk        ,
     input  logic                                              i_rst_n      ,
@@ -370,10 +374,10 @@ module cic_multichannel_top #(
     generate
         if (LOAD_AWARE_ARB) begin : gen_load_aware_arbiter
             cic_load_aware_arbiter #(
-                .NUM_CHANNELS   (NUM_CHANNELS),
-                .TID_WIDTH      (TID_WIDTH)   ,
-                .LEVEL_WIDTH    (LEVEL_WIDTH) ,
-                .AGE_LIMIT      (AGE_LIMIT)   , 
+                .NUM_CHANNELS   (NUM_CHANNELS)  ,
+                .TID_WIDTH      (TID_WIDTH)     ,
+                .LEVEL_WIDTH    (LEVEL_WIDTH)   ,
+                .AGE_LIMIT      (AGE_LIMIT)     , 
                 .HIGH_WATERMARK (HIGH_WATERMARK),
                 .REGISTER_KEYS  (1'b1)
             ) u_arbiter (
@@ -382,7 +386,7 @@ module cic_multichannel_top #(
                 .i_level       (fifo_level) ,
                 .o_grant_valid (grant_valid),
                 .o_grant_tid   (grant_tid)  ,
-                .i_grant_take  (grant_take),
+                .i_grant_take  (grant_take) ,
                 .i_write       (fifo_wr_en)
             );
         end else begin : gen_simple_arbiter
@@ -437,6 +441,7 @@ module cic_multichannel_top #(
     cic_decimator_top #(
         .NUM_CHANNELS (NUM_CHANNELS),
         .TID_WIDTH    (TID_WIDTH)   ,
+        .FULL_FIR_GROWTH_W (FULL_FIR_GROWTH_W),
         .TDATA_OUT_W  (TDATA_OUT_W)
     ) u_cic (
         .i_clk         (i_clk)          ,

@@ -26,7 +26,7 @@ package cic_parameters_pkg;
     localparam bit PRUNING_EN         = 1'b0; // наличие/отсутствие Hogenauer pruning 1/0
 
     localparam logic [1:0] ROUND_MODE = 2'd0; // режимы округления для приведения разрядности, 0 - усечение, 1 - к +inf, 2 - к нулю
-    localparam bit COMP_AFR           = 1'b0; // наличие/отсутствие КИХ-компенсации АЧХ 1/0
+    localparam logic [1:0] COMP_AFR   = 2'd2; // режим наличие/отсутствие КИХ-компенсации АЧХ, 0 - компенсации нет, 1 - упрощенный КИХ фильтр, 2 - полный КИХ фильтр
 
     localparam int PRE_NORM_WIDTH = 0; // наличие/отсутствие предварительного уменьшения разрядности перед нормировкой, 0 - выключено, иначе требуемая ширина после последнего comb и перед нормировкой
 
@@ -65,11 +65,17 @@ package cic_parameters_pkg;
     localparam bit NORM_CSD_NEGATIVE [0:NORM_CSD_TERM_COUNT-1] = '{0}; // Знаки при слагаемых в CSD, 0 - "+", 1 - "-"
 
     // Параметры КИХ-компенсатора и графа MCM
-    localparam int MAX_WIDTH = 30;
-    localparam int NUM_COEF = 16;
-    localparam int NUM_STAGES = 7;
-    localparam int NUM_CALC = 12;
-    localparam int PRE_COEF_ADD [2][NUM_STAGES][NUM_CALC] = '{
+    localparam int FIR_MAX_WIDTH = 30; // Максимальная внутренняя разрядность КИХ-фильтра
+    localparam int FIR_OUT_SHIFT = 15; // Величина сдвига вправо выходного значения КИХ-фильтра для восстановления исходного масштаба
+    localparam int FIR_OUT_WIDTH = FIR_MAX_WIDTH - FIR_OUT_SHIFT; // Разрядность выходного сигнала КИХ-фильтра после сдвига вправо
+    localparam int FIR_NUM_COEF = 16; // Полное количество коэффициентов КИХ-фильтра, включая симметричные
+    localparam int FIR_NUM_STAGES = 7; // Количество стадий вычисления коэффициентов в графе MCM
+    localparam int FIR_NUM_CALC = 12; // Максимальное количество вычислительных ячеек на одной стадии графа MCM
+    // Индексы и знаки операндов графа MCM
+    // 0 — нулевое значение, 1 — входной сигнал, |k| > 1 — адрес вычислительной ячейки
+    // Отрицательный индекс означает вычитание соответствующего операнда
+    // Первое измерение задаёт номер операнда, второе — стадию, третье — вычислительную ячейку
+    localparam int FIR_PRE_COEF_ADD [2][FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{
             '{1, 1, 1, 1, 1, 1, 7, 0, 0, 0, 0, 0},
             '{2, 2, 3, -16, 17, 4, -19, 20, 6, -22, 23, 5},
@@ -89,7 +95,8 @@ package cic_parameters_pkg;
             '{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
         }
     };
-    localparam int PRE_COEF_SHIFT [2][NUM_STAGES][NUM_CALC] = '{
+    // Величины сдвигов влево каждого операнда перед выполнением арифметической операции
+    localparam int FIR_PRE_COEF_SHIFT [2][FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{
             '{1, 3, 4, 5, 6, 15, 0, 0, 0, 0, 0, 0},
             '{2, 2, 4, 0, 0, 3, 0, 0, 2, 0, 0, 5},
@@ -109,7 +116,8 @@ package cic_parameters_pkg;
             '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
         }
     };
-    localparam int OSHIFT [NUM_STAGES][NUM_CALC] = '{
+    // Величины сдвигов результатов арифметических операций, положительные — влево, отрицательные — вправо
+    localparam int FIR_OSHIFT [FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         '{0, 0, 0, 0, 0, 0, 2, 0, 0, 1, 0, 0},
         '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -118,7 +126,8 @@ package cic_parameters_pkg;
         '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
     };
-    localparam int TARG_COEF [NUM_STAGES][NUM_CALC] = '{
+    // Порядковые номера целевых коэффициентов КИХ-фильтра, 0 — промежуточный результат или неиспользуемая ячейка
+    localparam int FIR_TARG_COEF [FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{0, 0, 0, 0, 0, 8, 9, 0, 0, 0, 0, 0},
         '{0, 0, 0, 1, 16, 0, 2, 15, 0, 3, 14, 0},
         '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},

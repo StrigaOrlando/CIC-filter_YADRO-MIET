@@ -104,9 +104,8 @@ def cic_pruning(N: int, R: int, M: int, Bin: int, Bout: int):
     max(0, math.floor(minus_log2_F[i] + log2_noise_std + half_log_6_over_N))
     for i in range(2 * N)
     ]
-
     Bj[0] = 0
-    
+
     results = []
     for stage in range(1, 2 * N + 1):
         idx = stage - 1
@@ -338,7 +337,10 @@ def _package_parameters(N, R, M, Bout, divisor, matlab_exe, csd_file):
 
 
 def format_fir_mcm(data):
-    """Проверяет граф по hCOE и формирует восемь параметров пакета."""
+    """Проверяет граф по hCOE и формирует десять параметров пакета."""
+    shift = data.get("shift")
+    if type(shift) is not int or shift < 0:
+        raise ValueError("Invalid FIR output shift")
     scalars = ("MAX_WIDTH", "NUM_COEF", "NUM_STAGES", "NUM_CALC")
     if any(type(data[k]) is not int or data[k] <= 0 for k in scalars):
         raise ValueError("Invalid FIR dimensions")
@@ -384,13 +386,37 @@ def format_fir_mcm(data):
         return "'{\n" + ",\n".join(indent + "    " + r for r in rows) + "\n" + indent + "}"
 
     lines = ["    // Параметры КИХ-компенсатора и графа MCM"]
-    lines.extend(f"    localparam int {key} = {data[key]};" for key in scalars)
+    comments = {
+        "MAX_WIDTH": "Максимальная внутренняя разрядность КИХ-фильтра",
+        "OUT_SHIFT": "Величина сдвига вправо выходного значения КИХ-фильтра для восстановления исходного масштаба",
+        "NUM_COEF": "Полное количество коэффициентов КИХ-фильтра, включая симметричные",
+        "NUM_STAGES": "Количество стадий вычисления коэффициентов в графе MCM",
+        "NUM_CALC": "Максимальное количество вычислительных ячеек на одной стадии графа MCM",
+        "PRE_COEF_ADD": "Индексы и знаки операндов графа MCM",
+        "PRE_COEF_SHIFT": "Величины сдвигов влево каждого операнда перед выполнением арифметической операции",
+        "OSHIFT": "Величины сдвигов результатов арифметических операций, положительные — влево, отрицательные — вправо",
+        "TARG_COEF": "Порядковые номера целевых коэффициентов КИХ-фильтра, 0 — промежуточный результат или неиспользуемая ячейка",
+    }
+    for key in ("MAX_WIDTH", "OUT_SHIFT", "NUM_COEF", "NUM_STAGES", "NUM_CALC"):
+        value = shift if key == "OUT_SHIFT" else data[key]
+        lines.append(f"    localparam int FIR_{key} = {value}; // {comments[key]}")
+        if key == "OUT_SHIFT":
+            lines.append("    localparam int FIR_OUT_WIDTH = FIR_MAX_WIDTH - FIR_OUT_SHIFT; "
+                         "// Разрядность выходного сигнала КИХ-фильтра после сдвига вправо")
     for name, values in (("PRE_COEF_ADD", add), ("PRE_COEF_SHIFT", pre)):
+        lines.append(f"    // {comments[name]}")
+        if name == "PRE_COEF_ADD":
+            lines.extend([
+                "    // 0 — нулевое значение, 1 — входной сигнал, |k| > 1 — адрес вычислительной ячейки",
+                "    // Отрицательный индекс означает вычитание соответствующего операнда",
+                "    // Первое измерение задаёт номер операнда, второе — стадию, третье — вычислительную ячейку",
+            ])
         planes = [matrix(values[i:i + size], "        ") for i in (0, size)]
-        lines.append(f"    localparam int {name} [2][NUM_STAGES][NUM_CALC] = '{{\n        "
+        lines.append(f"    localparam int FIR_{name} [2][FIR_NUM_STAGES][FIR_NUM_CALC] = '{{\n        "
                      + ",\n        ".join(planes) + "\n    };")
     for name, values in (("OSHIFT", post), ("TARG_COEF", target)):
-        lines.append(f"    localparam int {name} [NUM_STAGES][NUM_CALC] = " + matrix(values, "    ") + ";")
+        lines.append(f"    // {comments[name]}")
+        lines.append(f"    localparam int FIR_{name} [FIR_NUM_STAGES][FIR_NUM_CALC] = " + matrix(values, "    ") + ";")
     return "\n".join(lines) + "\n"
 
 
@@ -398,7 +424,7 @@ def format_fir_mcm(data):
 # ---------------------------------------------------------------------------
 def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
                         mode1: bool = False, mode2: bool = False, mode3: bool = False,
-                        mode5: int = 0, mode6: bool = False,
+                        mode5: int = 0, mode6: int = 0,
                         filename: str = "cic_parameters_pkg.sv",
                         package_name: str = "cic_parameters_pkg",
                         NUM_CHANNELS: int = 4, CHANNEL_FIFO_DEPTH: int = 16,
@@ -414,6 +440,8 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
     ---------
     N, R, M, Bin, Bout : int
         Конфигурация CIC-фильтра.
+    mode6 : int
+        COMP_AFR задаёт режим компенсации АЧХ (0 — отключена, 1 — упрощённый КИХ, 2 — полный КИХ).
     filename : str
         Имя выходного файла.
     package_name : str
@@ -442,9 +470,11 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
         Полный текст сформированного пакета, который также записывается в файл.
     """
     # Единая обработка режимов для командной строки, интерактивного ввода и вызовов из модуля.
-    mode1, mode2, mode3, mode6 = (
-        parse_bool(value) for value in (mode1, mode2, mode3, mode6)
+    mode1, mode2, mode3 = (
+        parse_bool(value) for value in (mode1, mode2, mode3)
     )
+    if type(mode6) is not int or mode6 not in (0, 1, 2):
+        raise ValueError("COMP_AFR must be an integer: 0, 1, or 2")
     if type(mode5) is not int or mode5 not in (0, 1, 2):
         raise ValueError("ROUND_MODE must be an integer: 0, 1, or 2")
     validate_channel_parameters(NUM_CHANNELS, CHANNEL_FIFO_DEPTH, LOAD_AWARE_ARB,
@@ -512,7 +542,7 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
     w(f"    localparam bit PRUNING_EN         = 1'b{int(mode3)}; // наличие/отсутствие Hogenauer pruning 1/0")
     w("")
     w(f"    localparam logic [1:0] ROUND_MODE = 2'd{mode5}; // режимы округления для приведения разрядности, 0 - усечение, 1 - к +inf, 2 - к нулю")
-    w(f"    localparam bit COMP_AFR           = 1'b{int(mode6)}; // наличие/отсутствие КИХ-компенсации АЧХ 1/0")
+    w(f"    localparam logic [1:0] COMP_AFR   = 2'd{mode6}; // режим наличие/отсутствие КИХ-компенсации АЧХ, 0 - компенсации нет, 1 - упрощенный КИХ фильтр, 2 - полный КИХ фильтр")
     w("")
     w(f"    localparam int PRE_NORM_WIDTH = {pre_norm_width}; // наличие/отсутствие предварительного уменьшения разрядности перед нормировкой, 0 - выключено, иначе требуемая ширина после последнего comb и перед нормировкой")
     w("")
@@ -576,7 +606,8 @@ def generate_sv_package(N: int, R: int, M: int, Bin: int, Bout: int,
 # Интерфейс командной строки
 # ---------------------------------------------------------------------------
 
-BOOL_MODES = ("OUTPUT_MODE", "NORMALIZE", "PRUNING", "COMP_AFR")
+BOOL_MODES = ("OUTPUT_MODE", "NORMALIZE", "PRUNING")
+COMP_AFR_DESCRIPTION = "0 = no compensation, 1 = simplified FIR, 2 = full FIR"
 PARAMETERS = {
     "N": (3, 2, 6),
     "R": (8, 2, 700),
@@ -633,6 +664,8 @@ def build_parser():
                             help="Default: False; a flag without a value enables the mode")
     parser.add_argument("--ROUND_MODE", type=int, choices=(0, 1, 2), default=None,
                         help="0: truncate; 1: toward +inf; 2: toward zero (default: 0)")
+    parser.add_argument("--COMP_AFR", type=int, choices=(0, 1, 2), default=None,
+                        help=COMP_AFR_DESCRIPTION + " (default: 0)")
     parser.add_argument("--PRE_NORM_WIDTH", type=int, default=None,
                         help="Target width before normalization in bits (0 = off)")
     for name, (default, minimum, maximum) in CHANNEL_PARAMETERS.items():
@@ -715,13 +748,15 @@ def fill_missing_interactively(args):
                     break
                 print("Enter a number in (0, 1].")
         missing_modes = any(getattr(args, name) is None
-                            for name in (*BOOL_MODES, "ROUND_MODE"))
+                            for name in (*BOOL_MODES, "ROUND_MODE", "COMP_AFR"))
         if missing_modes and ask_mode("Configure unspecified modes?", default=False):
             for name in BOOL_MODES:
                 if getattr(args, name) is None:
                     setattr(args, name, ask_mode(f"{name} (True/False)"))
             if args.ROUND_MODE is None:
                 args.ROUND_MODE = ask_int("ROUND_MODE (0/1/2)", 0, 0, 2)
+            if args.COMP_AFR is None:
+                args.COMP_AFR = ask_int(f"COMP_AFR ({COMP_AFR_DESCRIPTION})", 0, 0, 2)
         if args.PRE_NORM_WIDTH is None:
             args.PRE_NORM_WIDTH = ask_int("PRE_NORM_WIDTH (bits, 0 = off)", 0, 0)   
         for name, (default, minimum, maximum) in CHANNEL_PARAMETERS.items():
@@ -738,6 +773,8 @@ def fill_missing_interactively(args):
             setattr(args, name, False)
     if args.ROUND_MODE is None:
         args.ROUND_MODE = 0
+    if args.COMP_AFR is None:
+        args.COMP_AFR = 0
     if args.COMP_L is None:
         args.COMP_L = 5
     if args.COMP_B is None:
@@ -772,7 +809,7 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     print(f"N={args.N}, R={args.R}, M={args.M}, Bin={args.Bin}, Bout={args.Bout}")
-    for name in (*BOOL_MODES, "ROUND_MODE"):
+    for name in (*BOOL_MODES, "ROUND_MODE", "COMP_AFR"):
         print(f"{name} = {getattr(args, name)}")
     for name in CHANNEL_PARAMETERS:
         print(f"{name} = {getattr(args, name)}")

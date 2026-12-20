@@ -1,10 +1,11 @@
 module mcm_core #(
-    parameter IN_WIDTH = 12,
-    parameter MAX_WIDTH = 30,
-    parameter NUM_COEF = 12,
-    parameter NUM_STAGES = 4,
-    parameter NUM_CALC = 4,
-    parameter int PRE_COEF_ADD [2][NUM_STAGES][NUM_CALC] = '{
+    parameter int FIR_IN_WIDTH = 12,
+    parameter int FIR_MAX_WIDTH = 30,
+    parameter int FIR_NUM_COEF = 12,
+    parameter int FIR_NUM_STAGES = 4,
+    parameter int FIR_NUM_CALC = 4,
+
+    parameter int FIR_PRE_COEF_ADD [2][FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{
             '{1, 1, 2, 1},
             '{1, 3, 3, 0},
@@ -18,7 +19,8 @@ module mcm_core #(
             '{-2, 0, 0, 0}
         }
     },
-    parameter int PRE_COEF_SHIFT [2][NUM_STAGES][NUM_CALC] = '{
+
+    parameter int FIR_PRE_COEF_SHIFT [2][FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{
             '{1, 2, 0, 6},
             '{4, 3, 3, 0},
@@ -32,100 +34,97 @@ module mcm_core #(
             '{2, 0, 0, 0}
         }
     },
-    parameter int OSHIFT [NUM_STAGES][NUM_CALC] = '{
+
+    parameter int FIR_OSHIFT [FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{0, 0, 3, 0},
         '{0, 0, 1, 0},
         '{0, 0, 0, 0},
         '{0, 0, 0, 0}
     },
-    parameter int TARG_COEF [NUM_STAGES][NUM_CALC] = '{
+
+    parameter int FIR_TARG_COEF [FIR_NUM_STAGES][FIR_NUM_CALC] = '{
         '{0, 8, 2, 3},
         '{4, 0, 5, 0},
         '{6, 7, 0, 0},
         '{1, 0, 0, 0}
     }
 )(
-    input clk,
-    input rst,
-
-    input [IN_WIDTH-1:0] i_x,
-
-    output [MAX_WIDTH-1 : 0] coef [NUM_COEF]
+    input logic clk,
+    input logic rst_n,
+    input logic signed [FIR_IN_WIDTH-1:0] i_x,
+    output logic signed [FIR_MAX_WIDTH-1:0] coef [FIR_NUM_COEF]
 );
-    function automatic int abs(input int val);
-        return (val<0) ? -val : val;
+    localparam int SLOTS = FIR_NUM_STAGES * FIR_NUM_CALC;
+    wire signed [FIR_MAX_WIDTH-1:0] x_ext = $signed(i_x);
+    wire signed [FIR_MAX_WIDTH-1:0] value [FIR_NUM_STAGES][SLOTS+2];
+    logic signed [FIR_MAX_WIDTH-1:0] pipe_ff [FIR_NUM_STAGES][SLOTS+2];
+
+    function automatic int abs_addr(input int a);
+        return a < 0 ? -a : a;
     endfunction
 
-    logic [MAX_WIDTH-1:0] pre_coef [NUM_STAGES][NUM_STAGES * NUM_CALC + 1] = '{default: 0};
-
-    logic [MAX_WIDTH-1:0] wire_a [NUM_STAGES * NUM_CALC + 1];
-    logic [MAX_WIDTH-1:0] wire_b [NUM_STAGES * NUM_CALC + 1];
-    logic [MAX_WIDTH-1:0] wire_pre_coef [NUM_STAGES * NUM_CALC + 1];
-
-    generate
-        always_ff @(posedge clk) begin
-            if (!rst) begin
-                pre_coef[0][0] <= i_x;
-                for (int i = 1; i < NUM_STAGES; i++) begin
-                    pre_coef[i][0] <= pre_coef[i-1][0];
-                end
-            end
-        end
-    endgenerate
+    function automatic int tap_address(input int tap);
+        tap_address = 0;
+        for (int i=0;i<FIR_NUM_STAGES;i++)
+            for (int j=0;j<FIR_NUM_CALC;j++)
+                if (FIR_TARG_COEF[i][j] == tap)
+                    tap_address = i*FIR_NUM_CALC + j + 2;
+    endfunction
 
     generate
-        for(genvar i = 0; i < NUM_STAGES; i++) begin : stage
-            for (genvar j = 0; j < NUM_CALC; j++) begin : calc
+        for (genvar i=0; i<FIR_NUM_STAGES; i++) begin : gen_stage
+            assign value[i][0] = '0;
+            if (i == 0) assign value[i][1] = x_ext;
+            else        assign value[i][1] = pipe_ff[i-1][1];
 
-                localparam int IDX = i*NUM_CALC + j + 1;
+            for (genvar j=0; j<SLOTS; j++) begin : gen_node
+                if (j < i*FIR_NUM_CALC) begin : gen_delay
+                    assign value[i][j+2] = pipe_ff[i-1][j+2];
+                end else if (j < (i+1)*FIR_NUM_CALC) begin : gen_calc
+                    localparam int COL = j-i*FIR_NUM_CALC;
+                    localparam int A = FIR_PRE_COEF_ADD[0][i][COL];
+                    localparam int B = FIR_PRE_COEF_ADD[1][i][COL];
+                    localparam int AA = abs_addr(A);
+                    localparam int BB = abs_addr(B);
 
-                if (PRE_COEF_ADD[0][i][j] != 0 || PRE_COEF_ADD[1][i][j] != 0) begin
                     sum_shift #(
-                        .MAX_WIDTH(MAX_WIDTH),
-                        .SHIFT_A(PRE_COEF_SHIFT[0][i][j]),
-                        .SHIFT_B(PRE_COEF_SHIFT[1][i][j]),
-                        .SIGN_A(PRE_COEF_ADD[0][i][j]),
-                        .SIGN_B(PRE_COEF_ADD[1][i][j]),
-                        .OSHIFT(OSHIFT[i][j])
-                    ) calc_pre_coef(
-                        .i_data_a(wire_a[IDX]),
-                        .i_data_b(wire_b[IDX]),
-                        .o_data(wire_pre_coef[IDX])
+                        .FIR_MAX_WIDTH(FIR_MAX_WIDTH),
+                        .SHIFT_A(FIR_PRE_COEF_SHIFT[0][i][COL]),
+                        .SHIFT_B(FIR_PRE_COEF_SHIFT[1][i][COL]),
+                        .SIGN_A(A),
+                        .SIGN_B(B),
+                        .FIR_OSHIFT(FIR_OSHIFT[i][COL])
+                    ) u_sum (
+                        .i_data_a(value[i][AA]),
+                        .i_data_b(value[i][BB]),
+                        .o_data(value[i][j+2])
                     );
+                end else begin : gen_unused
+                    assign value[i][j+2] = '0;
+                end
+            end
 
-                    if (i == 0 && abs(PRE_COEF_ADD[0][i][j])-1 == 0) begin
-                        assign wire_a[IDX] = i_x;
-                        assign wire_b[IDX] = i_x;
-                    end else if (abs(PRE_COEF_ADD[0][i][j])-1 <= (i+1)*NUM_CALC && abs(PRE_COEF_ADD[0][i][j])-1 >= i*NUM_CALC) begin
-                        assign wire_a[IDX] = wire_pre_coef[abs(PRE_COEF_ADD[0][i][j])-1];
-                        assign wire_b[IDX] = '0;
-                    end else begin
-                        assign wire_a[IDX] = pre_coef[i-1][abs(PRE_COEF_ADD[0][i][j])-1];
-                        assign wire_b[IDX] = pre_coef[i-1][abs(PRE_COEF_ADD[1][i][j])-1];
-                    end
-
-                    always_ff @(posedge clk) begin
-                        if (rst) begin
-                            pre_coef[i] = '{default : 0};
-                        end else
-                        begin
-                            pre_coef[i][IDX] <= wire_pre_coef[IDX];
-
-                            for (int k = i; k < NUM_STAGES-2; k++) begin
-                                pre_coef[k+1][IDX] <= pre_coef[k][IDX];
-                            end
+            if (i < FIR_NUM_STAGES-1) begin : gen_pipe
+                for (genvar p=0; p<SLOTS+2; p++) begin : gen_reg
+                    if (p <= (i+1)*FIR_NUM_CALC+1) begin
+                        always_ff @(posedge clk or negedge rst_n) begin
+                            if (!rst_n) pipe_ff[i][p] <= '0;
+                            else        pipe_ff[i][p] <= value[i][p];
                         end
+                    end else begin
+                        assign pipe_ff[i][p] = '0;
                     end
-
-                    if (TARG_COEF[i][j] != 0) begin
-                        if (i == NUM_STAGES-1)
-                            assign coef[TARG_COEF[i][j]-1] = wire_pre_coef[IDX];
-                        else
-                            assign coef[TARG_COEF[i][j]-1] = pre_coef[NUM_STAGES-2][IDX];
-                    end
+                end
+            end else begin : gen_no_pipe
+                for (genvar p=0; p<SLOTS+2; p++) begin
+                    assign pipe_ff[i][p] = '0;
                 end
             end
         end
-    endgenerate
 
+        for (genvar c=0;c<FIR_NUM_COEF;c++) begin : gen_output
+            localparam int ADDR = tap_address(c+1);
+            assign coef[c] = value[FIR_NUM_STAGES-1][ADDR];
+        end
+    endgenerate
 endmodule

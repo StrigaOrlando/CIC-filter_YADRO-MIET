@@ -105,6 +105,8 @@ def cic_pruning(N: int, R: int, M: int, Bin: int, Bout: int):
     for i in range(2 * N)
     ]
 
+    Bj[0] = 0
+    
     results = []
     for stage in range(1, 2 * N + 1):
         idx = stage - 1

@@ -11,7 +11,7 @@ module cic_decimator_top #(
     parameter int PRE_NORM_WIDTH            = cic_parameters_pkg::PRE_NORM_WIDTH            ,
     parameter int NUM_CHANNELS              = 1                                             ,
     parameter int TID_WIDTH                 = (NUM_CHANNELS <= 1) ? 1 : $clog2(NUM_CHANNELS),
-    parameter bit COMP_AFR                  = cic_parameters_pkg::COMP_AFR                  ,
+    parameter logic [1:0] COMP_AFR          = cic_parameters_pkg::COMP_AFR                  ,
     parameter int COMP_L                    = cic_parameters_pkg::COMP_L                    ,
     parameter int COMP_COEFF_FRAC_BITS      = cic_parameters_pkg::COMP_COEFF_FRAC_BITS      ,
     parameter int signed COMP_COEFF_Q [0:3] = cic_parameters_pkg::COMP_COEFF_Q              ,
@@ -22,11 +22,14 @@ module cic_decimator_top #(
         cic_parameters_pkg::NORM_CSD_SHIFT,
     parameter bit NORM_CSD_NEGATIVE [0:NORM_CSD_TERM_COUNT-1] =
         cic_parameters_pkg::NORM_CSD_NEGATIVE,
+    parameter int FULL_FIR_GROWTH_W =
+        ((cic_parameters_pkg::FIR_OUT_WIDTH > OUT_WIDTH)
+         ? cic_parameters_pkg::FIR_OUT_WIDTH - OUT_WIDTH : 0) + 1,
     parameter int TDATA_OUT_W       =
       (((((OUTPUT_MODE == 0) ? OUT_WIDTH :
           ((NORMALIZE ? IN_WIDTH :
             cic_parameters_pkg::FULL_WIDTH) +
-           (COMP_AFR ? COMP_GROWTH_W : 0))) + 7) / 8) * 8)
+           (COMP_AFR == 2 ? FULL_FIR_GROWTH_W : (COMP_AFR == 1 ? COMP_GROWTH_W : 0)))) + 7) / 8) * 8)
 ) (
     input  logic                          i_clk         ,
     input  logic                          i_rst_n       ,
@@ -57,12 +60,16 @@ module cic_decimator_top #(
     localparam int NORM_KEEP_FRAC = (NORMALIZE && COMP_AFR && NORM_FRAC_BITS > 0)
                                   ? ((NORM_FRAC_BITS < 2) ? NORM_FRAC_BITS : 2) : 0;
     localparam int NORM_DATA_WIDTH = EFFECTIVE_WIDTH + NORM_KEEP_FRAC;
-    localparam int COMP_OUT_WIDTH   = EFFECTIVE_WIDTH + COMP_GROWTH_W                 ;
+    localparam int MCM_MAX_WIDTH = cic_parameters_pkg::FIR_MAX_WIDTH
+                                  + ((NORM_DATA_WIDTH > OUT_WIDTH) ? NORM_DATA_WIDTH - OUT_WIDTH : 0) + 1;
+    localparam int COMP_ACTIVE_GROWTH = (COMP_AFR == 2) ? FULL_FIR_GROWTH_W : ((COMP_AFR == 1) ? COMP_GROWTH_W : 0);
+    localparam int COMP_OUT_WIDTH   = EFFECTIVE_WIDTH + COMP_ACTIVE_GROWTH            ;
     localparam int POST_COMP_WIDTH  = COMP_AFR ? COMP_OUT_WIDTH : EFFECTIVE_WIDTH     ;
     localparam int ACTUAL_OUT_WIDTH = (OUTPUT_MODE == 0) ? OUT_WIDTH : POST_COMP_WIDTH;
     localparam int PRE_ACTIVE       = (NORMALIZE && S_PRE > 0) ? 1 : 0                ;
     localparam int PIPE_STAGES      = (2*N+1) + PRE_ACTIVE + (NORMALIZE ? 1 : 0)
-                                + (COMP_AFR ? 1 : 0) + (OUTPUT_MODE == 0 ? 1 : 0);
+                                + ((COMP_AFR == 2) ? cic_parameters_pkg::FIR_NUM_STAGES : ((COMP_AFR == 1) ? 1 : 0))
+                                + (OUTPUT_MODE == 0 ? 1 : 0);
     localparam int OUT_DEPTH = PIPE_STAGES + 2                                        ;
     localparam int PTR_W     = (OUT_DEPTH <= 1) ? 1 : $clog2(OUT_DEPTH)               ;
     localparam int CNT_W     = (OUT_DEPTH <= 1) ? 1 : $clog2(OUT_DEPTH+1)             ;
@@ -295,7 +302,27 @@ module cic_decimator_top #(
     endgenerate
 
     generate
-        if (COMP_AFR) begin : gen_fir_comp
+        if (COMP_AFR == 2) begin : gen_full_fir
+            Multiplierless_FIR_Filter #(
+                .FIR_IN_WIDTH  (NORM_DATA_WIDTH)                  ,
+                .FIR_MAX_WIDTH (MCM_MAX_WIDTH)                    ,
+                .FIR_OUT_SHIFT (cic_parameters_pkg::FIR_OUT_SHIFT),
+                .FIR_OUT_WIDTH (COMP_OUT_WIDTH)                   ,
+                .IN_FRAC_BITS  (NORM_KEEP_FRAC)                   ,
+                .ROUND_MODE    (ROUND_MODE)                       ,
+                .NUM_CHANNELS  (NUM_CHANNELS)                     ,
+                .TID_WIDTH     (TID_WIDTH)
+            ) u_fir_comp (
+                .clk          (i_clk)    ,
+                .rst_n        (i_rst_n)  ,
+                .i_din        (norm_dout),
+                .i_din_valid  (norm_vld) ,
+                .i_tid        (norm_tid) ,
+                .o_dout       (comp_dout),
+                .o_dout_valid (comp_vld) ,
+                .o_tid        (comp_tid)
+            );
+        end else if (COMP_AFR == 1) begin : gen_fir_comp
             cic_fir_comp #(
                 .IN_WIDTH        (NORM_DATA_WIDTH)     ,
                 .OUT_WIDTH       (COMP_OUT_WIDTH)      ,
@@ -348,6 +375,5 @@ module cic_decimator_top #(
             assign round_tid = comp_tid                     ;
         end
     endgenerate
-
     assign packed_result = $signed(round_dout);
 endmodule : cic_decimator_top
